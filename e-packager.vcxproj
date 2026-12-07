@@ -208,6 +208,7 @@
     <ClCompile Include="src\PathHelper.cpp" />
     <ClCompile Include="src\RuntimeLogger.cpp" />
     <ClCompile Include="src\ELanguageEnvironment.cpp" />
+    <ClCompile Include="src\ComSupportLibraryMetadata.cpp" />
     <ClCompile Include="src\SupportLibraryPublicInfo.cpp" />
     <ClCompile Include="src\SupportLibraryRuntime.cpp" />
     <ClCompile Include="src\FormControlPropertyBridge.cpp" />
@@ -273,6 +274,7 @@
     <ClInclude Include="src\RuntimeLogger.h" />
     <ClInclude Include="src\OperationStageTimer.h" />
     <ClInclude Include="src\ELanguageEnvironment.h" />
+    <ClInclude Include="src\ComSupportLibraryMetadata.h" />
     <ClInclude Include="src\SupportLibraryPublicInfo.h" />
     <ClInclude Include="src\SupportLibraryMetadataCodec.h" />
     <ClInclude Include="src\SupportLibraryRuntime.h" />
