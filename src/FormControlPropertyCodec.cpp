@@ -3,6 +3,7 @@
 #include "RuntimeLogger.h"
 #include "FormControlPropertyBridge.h"
 #include "CommonWindowEvents.h"
+#include "ComSupportLibraryMetadata.h"
 
 // 通过 lib2.h 的公开窗口单元接口编解码核心及第三方控件属性。
 #include <Windows.h>
@@ -1748,7 +1749,10 @@ FormControlPropertyCodec::LibraryState* FormControlPropertyCodec::EnsureLibrary(
 	const std::string libraryName = PathToUtf8(std::filesystem::path(requestedLibrary.fileName));
 	runtime_logger::LogLibrarySearch("control_properties", libraryName, Utf8PathToPath(m_sourcePath), candidates);
 	bool candidateExists = false;
+	bool hasNativeCandidate = false;
 	for (const auto& candidate : candidates) {
+		if (support_library_public_info::IsComSupportLibrary(candidate)) continue;
+		hasNativeCandidate = true;
 		HMODULE module = LoadLibraryExW(candidate.c_str(), nullptr, 0);
 		if (module == nullptr) {
 			const DWORD errorCode = GetLastError();
@@ -1785,6 +1789,7 @@ FormControlPropertyCodec::LibraryState* FormControlPropertyCodec::EnsureLibrary(
 			"support_library_loaded: context=control_properties, path=" + state.path);
 		return &state;
 	}
+	if (!hasNativeCandidate && !candidates.empty()) return nullptr;
 	runtime_logger::Write(runtime_logger::Level::Warning,
 		std::string(candidateExists ? "support_library_unavailable" : "support_library_not_found") +
 		": context=control_properties, name=" + libraryName);

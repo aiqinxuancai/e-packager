@@ -1,4 +1,5 @@
 ﻿#include "BuiltinTypeNames.h"
+#include "ComSupportLibraryMetadata.h"
 #include "SupportLibraryPublicInfo.h"
 #include "SupportLibraryRuntime.h"
 #include "RuntimeLogger.h"
@@ -1372,6 +1373,54 @@ bool TryLoadSupportLibraryDump(
 	} restoreStringEncoding { previousStringEncoding };
 	runtime_logger::Write(runtime_logger::Level::Info,
 		"support_library_load_begin: path=" + PathToUtf8(filePath));
+
+	if (IsComSupportLibrary(filePath)) {
+		LibraryMetadata metadata;
+		if (!LoadComSupportLibraryMetadata(filePath, metadata, outDump.explain, outError)) {
+			runtime_logger::Write(runtime_logger::Level::Warning,
+				"support_library_npk_load_failed: path=" + PathToUtf8(filePath) + ", reason=" + LocalToUtf8Text(outError));
+			return false;
+		}
+		outDump.filePath = PathToUtf8(filePath);
+		outDump.fileName = metadata.fileName;
+		outDump.name = metadata.name;
+		outDump.guid = metadata.guid;
+		outDump.majorVersion = metadata.majorVersion;
+		outDump.minorVersion = metadata.minorVersion;
+		outDump.commandCount = metadata.declaredCommandCount;
+		outDump.dataTypeCount = static_cast<int>(metadata.dataTypes.size());
+		if (includeDumpText) {
+			auto& lines = outDump.lines;
+			lines = { "支持库名称：" + metadata.name,
+				"版本：" + std::to_string(metadata.majorVersion) + "." + std::to_string(metadata.minorVersion),
+				"说明：" + outDump.explain, "", "[数据类型]" };
+			const auto typeName = [&](const std::uint32_t id) {
+				return id > 0 && id <= metadata.dataTypes.size() ? metadata.dataTypes[id - 1].name : e2txt::GetBuiltinTypeName(id);
+			};
+			for (const auto& type : metadata.dataTypes) {
+				if (type.name.empty()) continue;
+				lines.push_back(".数据类型 " + type.name);
+				for (const auto& element : type.elements) {
+					if (element.name.empty()) continue;
+					lines.push_back("  .成员 " + element.name + ", " + typeName(element.dataType) +
+						((type.state & LDT_ENUM) != 0 ? ", " + std::to_string(element.defaultValue) : ""));
+				}
+				for (const auto index : type.commandIndexes) {
+					const auto& command = metadata.commands[index];
+					lines.push_back("  .成员命令 " + command.name + ", " + typeName(command.returnType) +
+						", 编号=" + std::to_string(command.index));
+					for (const auto& arg : command.arguments) lines.push_back("    .参数 " + arg.name + ", " + typeName(arg.dataType));
+				}
+				for (const auto& name : type.eventNames) if (!name.empty()) lines.push_back("  .事件 " + name);
+				lines.emplace_back();
+			}
+		}
+		runtime_logger::Write(runtime_logger::Level::Info,
+			"support_library_npk_loaded: path=" + outDump.filePath + ", commands=" + std::to_string(outDump.commandCount) +
+			", data_types=" + std::to_string(outDump.dataTypeCount));
+		if (outMetadata != nullptr) *outMetadata = std::move(metadata);
+		return true;
+	}
 
 	// GetNewInf 和通知回调都是可执行代码，必须先解析导入并完成 DLL 初始化。
 	// DONT_RESOLVE_DLL_REFERENCES 只适合检查映像，不能靠调用后的元数据猜测是否需要初始化。
