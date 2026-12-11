@@ -12575,7 +12575,7 @@ std::vector<std::uint8_t> BuildCodeSection(
 	if (canReuseNativeProgramHeader && (nativeProgramHeader->flag1 & 0x1) != 0) {
 		writer.WriteBytes(nativeProgramHeader->unk3Op);
 	}
-	writer.WriteDynamicBytes(canReuseNativeProgramHeader ? nativeProgramHeader->icon : std::vector<std::uint8_t>{});
+	writer.WriteDynamicBytes(nativeProgramHeader != nullptr ? nativeProgramHeader->icon : std::vector<std::uint8_t>{});
 	writer.WriteDynamicText(canReuseNativeProgramHeader ? nativeProgramHeader->debugCommandLine : std::string());
 
 	WriteBlocksWithIdAndMemoryAddress(writer, model.classes, [](ByteWriter& out, const RestoreClass& item) {
