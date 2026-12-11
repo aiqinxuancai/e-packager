@@ -18,7 +18,30 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(FormControlSupportLibrary, fileName, resolved
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(FormControlEventParameter, name, type, byReference)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(FormControlEventDefinition, index, name, returnType, parameters)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(FormControlPropertyDefinition, name, englishName, xmlName, dataType, state, metadataIndex, callbackIndex)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(FormControlPropertyValue, definition, kind, integerValue, doubleValue, booleanValue, textValue, binaryValue)
+// CBOR 字节串避免把大块属性数据展开成逐字节的 JSON 节点。
+inline std::vector<std::uint8_t> ReadFormControlBytes(const nlohmann::json& value)
+{
+    if (value.is_binary()) return value.get_binary();
+    return value.get<std::vector<std::uint8_t>>();
+}
+
+inline void to_json(nlohmann::json& json, const FormControlPropertyValue& value)
+{
+    json = {{"definition", value.definition}, {"kind", value.kind}, {"integerValue", value.integerValue},
+        {"doubleValue", value.doubleValue}, {"booleanValue", value.booleanValue}, {"textValue", value.textValue},
+        {"binaryValue", nlohmann::json::binary(value.binaryValue)}};
+}
+
+inline void from_json(const nlohmann::json& json, FormControlPropertyValue& value)
+{
+    json.at("definition").get_to(value.definition);
+    json.at("kind").get_to(value.kind);
+    json.at("integerValue").get_to(value.integerValue);
+    json.at("doubleValue").get_to(value.doubleValue);
+    json.at("booleanValue").get_to(value.booleanValue);
+    json.at("textValue").get_to(value.textValue);
+    value.binaryValue = ReadFormControlBytes(json.at("binaryValue"));
+}
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(FormControlPropertyCollection, definition, kind, textValues, integerValues)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(FormControlPropertyXmlNode, name, attributes, children)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(FormControlPropertySemanticData, collections, structured)

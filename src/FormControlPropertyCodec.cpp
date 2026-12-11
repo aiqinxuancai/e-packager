@@ -2198,7 +2198,8 @@ bool FormControlPropertyCodec::Decode(
 {
 	if (m_executionMode == FormControlExecutionMode::Isolated) {
 		auto request = nlohmann::json::from_cbor(BridgeContext());
-		request.update({{"operation", "decode"}, {"type", dataType}, {"data", propertyData}, {"form", formId}, {"unit", unitId}});
+		request.update({{"operation", "decode"}, {"type", dataType}, {"data", nlohmann::json::binary(propertyData)},
+			{"form", formId}, {"unit", unitId}});
 		nlohmann::json response;
 		if (!InvokeFormControlWorker(request, response, outError)) return false;
 		outValues = response.at("values").get<std::vector<FormControlPropertyValue>>();
@@ -2294,11 +2295,11 @@ bool FormControlPropertyCodec::Apply(
 	if (m_executionMode == FormControlExecutionMode::Isolated) {
 		auto request = nlohmann::json::from_cbor(BridgeContext());
 		// 只发送属性，名称、位置等保留字段不影响结果，相同控件可复用桥接缓存。
-		request.update({{"operation", "apply"}, {"type", dataType}, {"data", originalData}, {"form", formId},
+		request.update({{"operation", "apply"}, {"type", dataType}, {"data", nlohmann::json::binary(originalData)}, {"form", formId},
 			{"unit", unitId}, {"attributes", propertyAttributes}, {"children", xmlChildren}});
 		nlohmann::json response;
 		if (!InvokeFormControlWorker(request, response, outError)) return false;
-		outData = response.at("data").get<std::vector<std::uint8_t>>();
+		outData = ReadFormControlBytes(response.at("data"));
 		return true;
 	}
 	return ApplyInProcess(dataType, originalData, formId, unitId, propertyAttributes, xmlChildren,
@@ -2587,7 +2588,7 @@ bool FormControlPropertyCodec::CanRebuildFromXml(
 	}
 	if (m_executionMode == FormControlExecutionMode::Isolated) {
 		auto request = nlohmann::json::from_cbor(BridgeContext());
-		request.update({{"operation", "rebuildable"}, {"type", dataType}, {"data", originalData}, {"form", formId},
+		request.update({{"operation", "rebuildable"}, {"type", dataType}, {"data", nlohmann::json::binary(originalData)}, {"form", formId},
 			{"unit", unitId}, {"attributes", propertyAttributes}, {"children", xmlChildren}});
 		nlohmann::json response;
 		std::string error;

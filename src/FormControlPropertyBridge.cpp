@@ -104,20 +104,20 @@ json ProcessRequest(const json& request, WorkerContext& context)
         } else if (operation == "decode") {
             std::vector<FormControlPropertyValue> values;
             FormControlPropertySemanticData semantic;
-            response["ok"] = codec.Decode(type, request.at("data"), request.at("form"),
+            response["ok"] = codec.Decode(type, ReadFormControlBytes(request.at("data")), request.at("form"),
                 request.at("unit"), values, &error, &semantic);
             response["values"] = values;
             response["semantic"] = semantic;
         } else if (operation == "apply") {
             std::vector<std::uint8_t> data;
-            response["ok"] = codec.Apply(type, request.at("data"), request.at("form"),
+            response["ok"] = codec.Apply(type, ReadFormControlBytes(request.at("data")), request.at("form"),
                 request.at("unit"), request.at("attributes"), data, &error,
                 request.at("children").get<std::vector<FormControlPropertyXmlNode>>());
-            response["data"] = data;
+            response["data"] = json::binary(std::move(data));
         } else if (operation == "rebuildable") {
             // 重建与比较在同一请求内完成，避免为每个控件额外往返传输属性数据。
             std::string reason;
-            response["rebuildable"] = codec.CanRebuildFromXml(type, request.at("data"), request.at("form"),
+            response["rebuildable"] = codec.CanRebuildFromXml(type, ReadFormControlBytes(request.at("data")), request.at("form"),
                 request.at("unit"), request.at("attributes"),
                 request.at("children").get<std::vector<FormControlPropertyXmlNode>>(), &reason);
             response["reason"] = reason;

@@ -26,7 +26,7 @@ using Microsoft::WRL::ComPtr;
 
 constexpr int kMaxTableSize = 65535;
 constexpr UINT kNpkCodePage = 936;
-// iPlot 的原工程编号显示，每个非枚举类型的显式命令之后还有 9 个槽。
+// 按现有样本校验结果保留非枚举类型的附加命令槽，避免后续编号偏移。
 constexpr int kComCommandSlotsPerType = 9;
 
 struct WrapperType {
