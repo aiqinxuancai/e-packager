@@ -1,4 +1,5 @@
 ﻿#include "BuiltinTypeNames.h"
+#include "ComWrapperLibrary.h"
 #include "SupportLibraryPublicInfo.h"
 #include "SupportLibraryRuntime.h"
 #include "RuntimeLogger.h"
@@ -1353,6 +1354,45 @@ struct SupportLibraryAnnotationEntry {
 	size_t pendingExportIndex = static_cast<size_t>(-1);
 };
 
+// 加载原生支持库并取得 GetNewInf 返回的 LIB_INFO；失败时返回空并写入错误文本。
+const LIB_INFO* LoadNativeLibraryInfo(const std::filesystem::path& filePath, std::string& outError)
+{
+	// GetNewInf 和通知回调都是可执行代码，必须先解析导入并完成 DLL 初始化。
+	// DONT_RESOLVE_DLL_REFERENCES 只适合检查映像，不能靠调用后的元数据猜测是否需要初始化。
+	const HMODULE module = LoadLibraryExW(filePath.c_str(), nullptr, 0);
+	if (module == nullptr) {
+		const DWORD errorCode = GetLastError();
+		outError = "LoadLibraryEx failed (Win32 error=" + std::to_string(errorCode) + ")";
+		runtime_logger::Write(runtime_logger::Level::Warning,
+			"support_library_native_load_failed: path=" + PathToUtf8(filePath) + ", " +
+			runtime_logger::DescribeWin32Error(errorCode));
+		SetLastError(errorCode);
+		return nullptr;
+	}
+	// 保持已初始化支持库驻留：第三方库可能注册回调或启动线程，不能在读取元数据后卸载。
+	const auto getInfoProc = reinterpret_cast<PFN_GET_LIB_INFO>(GetProcAddress(module, FUNCNAME_GET_LIB_INFO));
+	if (getInfoProc == nullptr) {
+		outError = "GetNewInf not found";
+		runtime_logger::Write(runtime_logger::Level::Error,
+			"support_library_metadata_failed: path=" + PathToUtf8(filePath) + ", reason=" + outError);
+		return nullptr;
+	}
+	DWORD exceptionCode = 0;
+	const LIB_INFO* libInfo = support_library_runtime::CallGetLibInfo(getInfoProc, &exceptionCode);
+	if (libInfo == nullptr || !IsReadableMemoryRange(libInfo, sizeof(LIB_INFO))) {
+		outError = "GetNewInf returned invalid LIB_INFO";
+		if (exceptionCode != 0) {
+			std::ostringstream details;
+			details << "GetNewInf raised exception 0x" << std::hex << exceptionCode;
+			outError = details.str();
+		}
+		runtime_logger::Write(runtime_logger::Level::Error,
+			"support_library_metadata_failed: path=" + PathToUtf8(filePath) + ", reason=" + outError);
+		return nullptr;
+	}
+	return libInfo;
+}
+
 bool TryLoadSupportLibraryDump(
 	const std::filesystem::path& filePath,
 	LoadedSupportLibraryDump& outDump,
@@ -1373,38 +1413,22 @@ bool TryLoadSupportLibraryDump(
 	runtime_logger::Write(runtime_logger::Level::Info,
 		"support_library_load_begin: path=" + PathToUtf8(filePath));
 
-	// GetNewInf 和通知回调都是可执行代码，必须先解析导入并完成 DLL 初始化。
-	// DONT_RESOLVE_DLL_REFERENCES 只适合检查映像，不能靠调用后的元数据猜测是否需要初始化。
-	const HMODULE module = LoadLibraryExW(filePath.c_str(), nullptr, 0);
-	if (module == nullptr) {
-		const DWORD errorCode = GetLastError();
-		outError = "LoadLibraryEx failed (Win32 error=" + std::to_string(errorCode) + ")";
-		runtime_logger::Write(runtime_logger::Level::Warning,
-			"support_library_native_load_failed: path=" + PathToUtf8(filePath) + ", " +
-			runtime_logger::DescribeWin32Error(errorCode));
-		SetLastError(errorCode);
-		return false;
-	}
-	// 保持已初始化支持库驻留：第三方库可能注册回调或启动线程，不能在读取元数据后卸载。
-	const auto getInfoProc = reinterpret_cast<PFN_GET_LIB_INFO>(GetProcAddress(module, FUNCNAME_GET_LIB_INFO));
-	if (getInfoProc == nullptr) {
-		outError = "GetNewInf not found";
-		runtime_logger::Write(runtime_logger::Level::Error,
-			"support_library_metadata_failed: path=" + PathToUtf8(filePath) + ", reason=" + outError);
-		return false;
-	}
-	DWORD exceptionCode = 0;
-	const LIB_INFO* libInfo = support_library_runtime::CallGetLibInfo(getInfoProc, &exceptionCode);
-	if (libInfo == nullptr || !IsReadableMemoryRange(libInfo, sizeof(LIB_INFO))) {
-		outError = "GetNewInf returned invalid LIB_INFO";
-		if (exceptionCode != 0) {
-			std::ostringstream details;
-			details << "GetNewInf raised exception 0x" << std::hex << exceptionCode;
-			outError = details.str();
+	// 包装会话需覆盖整个读取过程，返回前才通知运行库释放其生成的 LIB_INFO。
+	com_wrapper_library::Session wrapperSession;
+	const LIB_INFO* libInfo = nullptr;
+	if (com_wrapper_library::IsWrapperLibraryFile(filePath)) {
+		if (!wrapperSession.Load(filePath, outError)) {
+			const DWORD errorCode = GetLastError();
+			runtime_logger::Write(runtime_logger::Level::Warning,
+				"support_library_wrapper_load_failed: path=" + PathToUtf8(filePath) + ", reason=" + outError);
+			SetLastError(errorCode);
+			return false;
 		}
-		runtime_logger::Write(runtime_logger::Level::Error,
-			"support_library_metadata_failed: path=" + PathToUtf8(filePath) + ", reason=" + outError);
-		return false;
+		libInfo = wrapperSession.Info();
+	}
+	else {
+		libInfo = LoadNativeLibraryInfo(filePath, outError);
+		if (libInfo == nullptr) return false;
 	}
 	g_supportLibraryStringsAreUtf8 = DetectUtf8MetadataStrings(libInfo);
 	std::string commandTableError;
@@ -2014,7 +2038,10 @@ bool TryBuildDependencyFromInput(
 
 	e2txt::Dependency dependency;
 	dependency.kind = e2txt::DependencyKind::ELib;
-	dependency.fileName = resolvedPath.stem().string();
+	// IDE 记录原生支持库的无扩展名文件名，而 COM/OCX 包装库记录带扩展名的描述文件名。
+	dependency.fileName = com_wrapper_library::IsWrapperLibraryFile(resolvedPath)
+		? resolvedPath.filename().string()
+		: resolvedPath.stem().string();
 	dependency.guid = dump.guid;
 	dependency.versionText = BuildVersionTextMajorMinor(dump);
 	dependency.name = dump.name.empty() ? dependency.fileName : dump.name;

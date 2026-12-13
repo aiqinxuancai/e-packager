@@ -209,6 +209,7 @@
     <ClCompile Include="src\RuntimeLogger.cpp" />
     <ClCompile Include="src\ELanguageEnvironment.cpp" />
     <ClCompile Include="src\SupportLibraryPublicInfo.cpp" />
+    <ClCompile Include="src\ComWrapperLibrary.cpp" />
     <ClCompile Include="src\SupportLibraryRuntime.cpp" />
     <ClCompile Include="src\FormControlPropertyBridge.cpp" />
     <ClCompile Include="src\WorkerMessagePipe.cpp" />
@@ -275,6 +276,7 @@
     <ClInclude Include="src\ELanguageEnvironment.h" />
     <ClInclude Include="src\SupportLibraryPublicInfo.h" />
     <ClInclude Include="src\SupportLibraryMetadataCodec.h" />
+    <ClInclude Include="src\ComWrapperLibrary.h" />
     <ClInclude Include="src\SupportLibraryRuntime.h" />
     <ClInclude Include="src\MappedPeCompatibility.inl" />
     <ClInclude Include="elib\lib2.h" />

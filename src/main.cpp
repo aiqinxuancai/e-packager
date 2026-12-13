@@ -99,7 +99,8 @@ bool IsSupportLibraryFileExtension(const std::filesystem::path& path)
 	std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char ch) {
 		return static_cast<char>(std::tolower(ch));
 	});
-	return extension == ".fne" || extension == ".fnr" || extension == ".dll";
+	// .npk/.opk 为 COM/OCX 包装支持库，由易语言运行库生成与原生支持库相同的接口表。
+	return extension == ".fne" || extension == ".fnr" || extension == ".dll" || extension == ".npk" || extension == ".opk";
 }
 
 std::filesystem::path BuildDefaultSupportLibraryDumpOutputPath(const std::filesystem::path& inputPath)

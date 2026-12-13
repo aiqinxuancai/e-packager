@@ -102,6 +102,8 @@ e-packager pack MyApp\ MyApp.e --password 123456
 
 # 导出支持库公开接口（仅 Win32 版）
 e-packager decrypt-fne MyLib.fne MyLib.txt
+# COM/OCX 包装支持库（.npk/.opk）与 IDE 一样由 lib\com.run / lib\ocx.run 生成接口表，需对应组件已注册
+e-packager decrypt-fne wmp9.npk wmp9.txt
 ```
 
 ---
