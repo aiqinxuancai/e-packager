@@ -34,6 +34,7 @@
 #include "SourcePreflightValidator.h"
 #include "SourceValidationCommand.h"
 #include "SupportLibraryPublicInfo.h"
+#include "ComSupportLibraryMetadata.h"
 #include "UpdateCheck.h"
 #include "WorkspaceProjectSupport.h"
 #include "WorkspaceUpdate.h"
@@ -99,7 +100,8 @@ bool IsSupportLibraryFileExtension(const std::filesystem::path& path)
 	std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char ch) {
 		return static_cast<char>(std::tolower(ch));
 	});
-	return extension == ".fne" || extension == ".fnr" || extension == ".dll";
+	return extension == ".fne" || extension == ".fnr" || extension == ".dll" ||
+		support_library_public_info::IsComSupportLibrary(path);
 }
 
 std::filesystem::path BuildDefaultSupportLibraryDumpOutputPath(const std::filesystem::path& inputPath)
@@ -2429,10 +2431,10 @@ void PrintUsage()
 	std::cout << Utf8Literal(u8"  通用选项：--e-dir <易语言目录> 或 --e-dir=<目录>，目录须包含 lib、static_lib、ecom；普通解包/回包仅从指定目录的 lib 加载支持库。") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager                           # 封包当前项目到 .\\pack\\<info.json sourceFileName>") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager <input.e|input.ec> [--password <text>] [--main-only] [--no-tool-output]       # 拆包 .e/.ec 文件到同目录下同名文件夹（拖放直接打开）") << std::endl;
-	std::cout << Utf8Literal(u8"  e-packager <input.fne>               # 导出支持库公开接口到同目录 .txt（仅 Win32 版可用）") << std::endl;
+	std::cout << Utf8Literal(u8"  e-packager <input.fne|input.npk|input.opk>          # 导出支持库公开接口到同目录 .txt") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager unpack <input.e|input.ec> <output-dir> [--password <text>] [--main-only] [--no-tool-output]    # 拆包到指定目录") << std::endl;
 	std::cout << Utf8Literal(u8"       --no-tool-output 不复制封包工具到解包目录及依赖模块目录；默认写出 tool/e-packager.exe。") << std::endl;
-	std::cout << Utf8Literal(u8"  e-packager decrypt-fne <input.fne> [output.txt]      # 导出支持库公开接口单文件（仅 Win32 版可用）") << std::endl;
+	std::cout << Utf8Literal(u8"  e-packager decrypt-fne <input.fne|input.npk|input.opk> [output.txt]  # COM 包装库需易语言安装，x64 版需配套 Win32 工作进程") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager pack <input-dir> <output.e|output.ec> [--password <text>] [--compile-check ...]  # 封包，可选 AutoLinker 无头编译确认") << std::endl;
 	std::cout << Utf8Literal(u8"       --compile-check [--eide <e.exe>] [--compile-target auto|win_exe|win_console_exe|win_dll|ecom] [--compile-static] [--compile-timeout <seconds>]") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager validate <input-dir> [--level editable|semantic|compile] [--diagnostics text|json] [--eide <e.exe>]  # 分级验证：可编辑回包、静态语义、IDE 实际编译") << std::endl;

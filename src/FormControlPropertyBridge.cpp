@@ -65,6 +65,15 @@ json ProcessRequest(const json& request, WorkerContext& context)
             }
             context.explicitDirectory = directory;
         }
+        if (request.at("operation") == "library_dump") {
+            support_library_public_info::PublicInfoText output;
+            std::string error;
+            response["ok"] = support_library_public_info::ReadPublicInfoText(
+                Utf8PathToPath(request.at("path").get<std::string>()), output, error);
+            response["output"] = output;
+            response["error"] = error;
+            return response;
+        }
         if (request.at("operation") == "library_metadata") {
             support_library_public_info::LibraryMetadata metadata;
             std::string error;

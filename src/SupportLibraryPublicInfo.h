@@ -57,7 +57,9 @@ struct DataTypeMetadata {
 	std::vector<std::string> propertyNames;
 	// 设计器属性类型按属性名称的相同索引排列。
 	std::vector<std::int16_t> propertyTypes;
+	std::vector<std::uint16_t> propertyStates;
 	std::vector<std::string> eventNames;
+	std::vector<std::uint32_t> eventStates;
 };
 
 // 支持库常量值描述。
@@ -116,7 +118,7 @@ ExportResult ExportDependencies(
 	const std::vector<e2txt::Dependency>& dependencies,
 	size_t workerCount = e2txt::kDefaultDependencyExportThreadCount);
 
-// 将单个支持库的公开接口导出为文本文件，仅 Win32 版可实际加载 x86 支持库。
+// 将单个支持库的公开接口导出为文本文件；x64 版通过 Win32 工作进程读取 COM 包装库。
 bool DumpSupportLibraryPublicInfoToFile(
 	const std::filesystem::path& inputPath,
 	const std::filesystem::path& outputPath,

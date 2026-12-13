@@ -397,15 +397,16 @@ std::string ReadAnsiText(const char* text)
 
 INT_PTR CallNotifyLibrarySafely(const PFN_NOTIFY_LIB notifyProc, const INT message)
 {
+	if (!support_library_runtime::CanCallNotify(notifyProc)) return NR_ERR;
 #if defined(_MSC_VER)
 	__try {
-		return notifyProc == nullptr ? NR_ERR : notifyProc(message, 0, 0);
+		return notifyProc(message, 0, 0);
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
 		return NR_ERR;
 	}
 #else
-	return notifyProc == nullptr ? NR_ERR : notifyProc(message, 0, 0);
+	return notifyProc(message, 0, 0);
 #endif
 }
 
@@ -1224,13 +1225,14 @@ bool IsReadableEventTable(const LIB_DATA_TYPE_INFO& dataType, const bool version
 void AppendDataTypeDetails(
 	std::vector<std::string>& lines,
 	const LIB_DATA_TYPE_INFO& dataType,
-	const LIB_INFO* libInfo)
+	const LIB_INFO* libInfo,
+	const bool isCom)
 {
 	const std::string typeName = ReadAnsiText(dataType.m_szName);
 	const std::string typeExplain = ReadAnsiText(dataType.m_szExplain);
 	const std::string typeEnglishName = ReadAnsiText(dataType.m_szEgName);
 	const auto stateLabels = BuildDataTypeStateLabels(dataType.m_dwState);
-	const bool usesProperties = support_library_runtime::UsesPropertyTable(dataType);
+	const bool usesProperties = support_library_runtime::UsesPropertyTable(dataType, isCom);
 
 	std::vector<std::string> headerFields;
 	headerFields.emplace_back(".数据类型 " + DisplayNameOrPlaceholder(typeName));
@@ -1374,78 +1376,30 @@ bool TryLoadSupportLibraryDump(
 	runtime_logger::Write(runtime_logger::Level::Info,
 		"support_library_load_begin: path=" + PathToUtf8(filePath));
 
-	if (IsComSupportLibrary(filePath)) {
-		LibraryMetadata metadata;
-		if (!LoadComSupportLibraryMetadata(filePath, metadata, outDump.explain, outError)) {
+	const bool isCom = IsComSupportLibrary(filePath);
+	ComSupportLibrary wrapper;
+	const LIB_INFO* libInfo = nullptr;
+	DWORD exceptionCode = 0;
+	if (isCom) {
+		libInfo = wrapper.Load(filePath, outError);
+	} else {
+		// GetNewInf 和通知回调要求完整初始化；普通 FNE 可能有后台线程，保持驻留。
+		const HMODULE module = LoadLibraryExW(filePath.c_str(), nullptr, 0);
+		if (module == nullptr) {
+			const DWORD errorCode = GetLastError();
+			outError = "LoadLibraryEx failed (Win32 error=" + std::to_string(errorCode) + ")";
 			runtime_logger::Write(runtime_logger::Level::Warning,
-				"support_library_npk_load_failed: path=" + PathToUtf8(filePath) + ", reason=" + LocalToUtf8Text(outError));
+				"support_library_native_load_failed: path=" + PathToUtf8(filePath) + ", " +
+				runtime_logger::DescribeWin32Error(errorCode));
+			SetLastError(errorCode);
 			return false;
 		}
-		outDump.filePath = PathToUtf8(filePath);
-		outDump.fileName = metadata.fileName;
-		outDump.name = metadata.name;
-		outDump.guid = metadata.guid;
-		outDump.majorVersion = metadata.majorVersion;
-		outDump.minorVersion = metadata.minorVersion;
-		outDump.commandCount = metadata.declaredCommandCount;
-		outDump.dataTypeCount = static_cast<int>(metadata.dataTypes.size());
-		if (includeDumpText) {
-			auto& lines = outDump.lines;
-			lines = { "支持库名称：" + metadata.name,
-				"版本：" + std::to_string(metadata.majorVersion) + "." + std::to_string(metadata.minorVersion),
-				"说明：" + outDump.explain, "", "[数据类型]" };
-			const auto typeName = [&](const std::uint32_t id) {
-				return id > 0 && id <= metadata.dataTypes.size() ? metadata.dataTypes[id - 1].name : e2txt::GetBuiltinTypeName(id);
-			};
-			for (const auto& type : metadata.dataTypes) {
-				if (type.name.empty()) continue;
-				lines.push_back(".数据类型 " + type.name);
-				for (const auto& element : type.elements) {
-					if (element.name.empty()) continue;
-					lines.push_back("  .成员 " + element.name + ", " + typeName(element.dataType) +
-						((type.state & LDT_ENUM) != 0 ? ", " + std::to_string(element.defaultValue) : ""));
-				}
-				for (const auto index : type.commandIndexes) {
-					const auto& command = metadata.commands[index];
-					lines.push_back("  .成员命令 " + command.name + ", " + typeName(command.returnType) +
-						", 编号=" + std::to_string(command.index));
-					for (const auto& arg : command.arguments) lines.push_back("    .参数 " + arg.name + ", " + typeName(arg.dataType));
-				}
-				for (const auto& name : type.eventNames) if (!name.empty()) lines.push_back("  .事件 " + name);
-				lines.emplace_back();
-			}
-		}
-		runtime_logger::Write(runtime_logger::Level::Info,
-			"support_library_npk_loaded: path=" + outDump.filePath + ", commands=" + std::to_string(outDump.commandCount) +
-			", data_types=" + std::to_string(outDump.dataTypeCount));
-		if (outMetadata != nullptr) *outMetadata = std::move(metadata);
-		return true;
+		const auto getInfoProc = reinterpret_cast<PFN_GET_LIB_INFO>(GetProcAddress(module, FUNCNAME_GET_LIB_INFO));
+		if (getInfoProc) libInfo = support_library_runtime::CallGetLibInfo(getInfoProc, &exceptionCode);
+		else outError = "GetNewInf not found";
 	}
-
-	// GetNewInf 和通知回调都是可执行代码，必须先解析导入并完成 DLL 初始化。
-	// DONT_RESOLVE_DLL_REFERENCES 只适合检查映像，不能靠调用后的元数据猜测是否需要初始化。
-	const HMODULE module = LoadLibraryExW(filePath.c_str(), nullptr, 0);
-	if (module == nullptr) {
-		const DWORD errorCode = GetLastError();
-		outError = "LoadLibraryEx failed (Win32 error=" + std::to_string(errorCode) + ")";
-		runtime_logger::Write(runtime_logger::Level::Warning,
-			"support_library_native_load_failed: path=" + PathToUtf8(filePath) + ", " +
-			runtime_logger::DescribeWin32Error(errorCode));
-		SetLastError(errorCode);
-		return false;
-	}
-	// 保持已初始化支持库驻留：第三方库可能注册回调或启动线程，不能在读取元数据后卸载。
-	const auto getInfoProc = reinterpret_cast<PFN_GET_LIB_INFO>(GetProcAddress(module, FUNCNAME_GET_LIB_INFO));
-	if (getInfoProc == nullptr) {
-		outError = "GetNewInf not found";
-		runtime_logger::Write(runtime_logger::Level::Error,
-			"support_library_metadata_failed: path=" + PathToUtf8(filePath) + ", reason=" + outError);
-		return false;
-	}
-	DWORD exceptionCode = 0;
-	const LIB_INFO* libInfo = support_library_runtime::CallGetLibInfo(getInfoProc, &exceptionCode);
 	if (libInfo == nullptr || !IsReadableMemoryRange(libInfo, sizeof(LIB_INFO))) {
-		outError = "GetNewInf returned invalid LIB_INFO";
+		if (outError.empty()) outError = isCom ? "InitCtl returned invalid LIB_INFO" : "GetNewInf returned invalid LIB_INFO";
 		if (exceptionCode != 0) {
 			std::ostringstream details;
 			details << "GetNewInf raised exception 0x" << std::hex << exceptionCode;
@@ -1583,7 +1537,7 @@ bool TryLoadSupportLibraryDump(
 				if (i != 0) {
 					lines.push_back("");
 				}
-				AppendDataTypeDetails(lines, libInfo->m_pDataType[i], libInfo);
+				AppendDataTypeDetails(lines, libInfo->m_pDataType[i], libInfo, isCom);
 			}
 		}
 
@@ -1623,31 +1577,34 @@ bool TryLoadSupportLibraryDump(
 						dataType.elements.push_back(std::move(element));
 					}
 				}
-				if (support_library_runtime::UsesPropertyTable(source) && source.m_nPropertyCount > 0 &&
+				if (support_library_runtime::UsesPropertyTable(source, isCom) && source.m_nPropertyCount > 0 &&
 					source.m_nPropertyCount <= kMaxSupportLibraryArrayCount && IsReadableMemoryRange(
 						source.m_pPropertyBegin, sizeof(UNIT_PROPERTY) * source.m_nPropertyCount)) {
 					for (int index = 0; index < source.m_nPropertyCount; ++index) {
 						dataType.propertyNames.push_back(ReadAnsiText(source.m_pPropertyBegin[index].m_szName));
 						dataType.propertyTypes.push_back(source.m_pPropertyBegin[index].m_shtType);
+						dataType.propertyStates.push_back(source.m_pPropertyBegin[index].m_wState);
 					}
 				}
-				// SDK 规定没有独立属性表的窗口组件仍具有公共属性。
-				if (dataType.propertyNames.empty() && support_library_runtime::UsesPropertyTable(source) &&
+				// 普通 FNE 的窗口可省略公共属性；InitCtl 的事件类型则确实没有属性。
+				if (!isCom && dataType.propertyNames.empty() && support_library_runtime::UsesPropertyTable(source) &&
 					(source.m_dwState & LDT_WIN_UNIT) != 0) {
 					static const UNIT_PROPERTY fixedProperties[] = { FIXED_WIN_UNIT_PROPERTY };
 					for (const auto& property : fixedProperties) {
 						dataType.propertyNames.push_back(ReadAnsiText(property.m_szName));
 						dataType.propertyTypes.push_back(property.m_shtType);
+						dataType.propertyStates.push_back(property.m_wState);
 					}
 				}
-				if (source.m_nEventCount > 0 && source.m_nEventCount <= kMaxSupportLibraryArrayCount &&
-					IsReadableMemoryRange(source.m_pEventBegin, sizeof(EVENT_INFO))) {
-					const auto* first = reinterpret_cast<const EVENT_INFO*>(source.m_pEventBegin);
-					const size_t stride = (first->m_dwState & EV_IS_VER2) ? sizeof(EVENT_INFO2) : sizeof(EVENT_INFO);
-					if (IsReadableMemoryRange(first, stride * source.m_nEventCount))
-						for (int index = 0; index < source.m_nEventCount; ++index)
-							dataType.eventNames.push_back(ReadAnsiText(reinterpret_cast<const EVENT_INFO*>(
-								reinterpret_cast<const BYTE*>(first) + index * stride)->m_szName));
+				const bool version2 = IsVersion2EventTable(source);
+				if (IsReadableEventTable(source, version2)) {
+					const size_t stride = version2 ? sizeof(EVENT_INFO2) : sizeof(EVENT_INFO);
+					const auto* first = reinterpret_cast<const BYTE*>(source.m_pEventBegin);
+					for (int index = 0; index < source.m_nEventCount; ++index) {
+						const auto* event = reinterpret_cast<const EVENT_INFO*>(first + index * stride);
+						dataType.eventNames.push_back(ReadAnsiText(event->m_szName));
+						dataType.eventStates.push_back(event->m_dwState);
+					}
 				}
 				outMetadata->dataTypes.push_back(std::move(dataType));
 			}
@@ -1778,10 +1735,12 @@ bool LoadSupportLibraryMetadata(
 	std::string& outError)
 {
 	LoadedSupportLibraryDump ignoredDump;
-	if (TryLoadSupportLibraryDump(inputPath, ignoredDump, outError, &outMetadata, false)) return true;
 #ifdef _WIN64
-	// x64 不能加载经典 x86 FNE，复用隔离工作进程读取真实接口表。
-	if (outError == "LoadLibraryEx failed (Win32 error=" + std::to_string(ERROR_BAD_EXE_FORMAT) + ")") {
+	// COM 包装库始终由 x86 运行库读取，不能将包装文件当成 PE 探测。
+	const bool isCom = IsComSupportLibrary(inputPath);
+	if (!isCom && TryLoadSupportLibraryDump(inputPath, ignoredDump, outError, &outMetadata, false)) return true;
+	if (isCom || outError == "LoadLibraryEx failed (Win32 error=" + std::to_string(ERROR_BAD_EXE_FORMAT) + ")") {
+		outMetadata = {};
 		runtime_logger::Write(runtime_logger::Level::Info,
 			"support_library_x86_worker_begin: path=" + PathToUtf8(inputPath));
 		nlohmann::json response;
@@ -1798,8 +1757,31 @@ bool LoadSupportLibraryMetadata(
 			"support_library_x86_worker_loaded: path=" + PathToUtf8(inputPath));
 		return true;
 	}
-#endif
 	return false;
+#else
+	return TryLoadSupportLibraryDump(inputPath, ignoredDump, outError, &outMetadata, false);
+#endif
+}
+
+bool ReadPublicInfoText(const std::filesystem::path& path, PublicInfoText& output, std::string& error)
+{
+#ifdef _WIN64
+	if (IsComSupportLibrary(path)) {
+		nlohmann::json response;
+		if (!e2txt::InvokeFormControlWorker(
+			{{"operation", "library_dump"}, {"path", PathToUtf8(path)}}, response, &error)) return false;
+		output = response.at("output").get<PublicInfoText>();
+		return true;
+	}
+#endif
+	LoadedSupportLibraryDump dump;
+	if (!TryLoadSupportLibraryDump(path, dump, error)) return false;
+	output.text = JoinLines(dump.lines);
+	output.summary = "name=" + (dump.name.empty() ? PathToUtf8(path.filename()) : LocalToUtf8Text(dump.name)) +
+		", commands=" + std::to_string(dump.commandCount) +
+		", data_types=" + std::to_string(dump.dataTypeCount) +
+		", constants=" + std::to_string(dump.constantCount);
+	return true;
 }
 
 bool DumpSupportLibraryPublicInfoToFile(
@@ -1826,26 +1808,17 @@ bool DumpSupportLibraryPublicInfoToFile(
 		effectiveInputPath = inputPath;
 	}
 
-	LoadedSupportLibraryDump dump;
-	if (!TryLoadSupportLibraryDump(effectiveInputPath, dump, outError)) {
+	PublicInfoText output;
+	if (!ReadPublicInfoText(effectiveInputPath, output, outError)) {
 		outError = "support_library_load_failed: " + PathToUtf8(effectiveInputPath) + " => " + outError;
 		return false;
 	}
 
-	if (!WriteUtf8TextFileBom(outputPath, JoinLines(dump.lines))) {
+	if (!WriteUtf8TextFileBom(outputPath, output.text)) {
 		outError = "write_support_library_dump_failed: " + PathToUtf8(outputPath);
 		return false;
 	}
-
-	const std::string summaryName = dump.name.empty()
-		? PathToUtf8(effectiveInputPath.filename())
-		: LocalToUtf8Text(dump.name);
-	outSummary =
-		"name=" + summaryName +
-		", commands=" + std::to_string(dump.commandCount) +
-		", data_types=" + std::to_string(dump.dataTypeCount) +
-		", constants=" + std::to_string(dump.constantCount) +
-		", output=" + PathToUtf8(outputPath);
+	outSummary = output.summary + ", output=" + PathToUtf8(outputPath);
 	return true;
 }
 
@@ -2063,7 +2036,7 @@ bool TryBuildDependencyFromInput(
 
 	e2txt::Dependency dependency;
 	dependency.kind = e2txt::DependencyKind::ELib;
-	dependency.fileName = resolvedPath.stem().string();
+	dependency.fileName = (IsComSupportLibrary(resolvedPath) ? resolvedPath.filename() : resolvedPath.stem()).string();
 	dependency.guid = dump.guid;
 	dependency.versionText = BuildVersionTextMajorMinor(dump);
 	dependency.name = dump.name.empty() ? dependency.fileName : dump.name;
