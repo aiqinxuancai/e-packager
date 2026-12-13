@@ -40,8 +40,8 @@ SOURCE = '''.版本 2
 '''
 
 
-def run(args, log, expect_success=True):
-    result = subprocess.run([str(a) for a in args], capture_output=True)
+def run(args, log, expect_success=True, cwd=None):
+    result = subprocess.run([str(a) for a in args], capture_output=True, cwd=cwd)
     log.write_bytes(result.stdout + result.stderr)
     if expect_success:
         assert result.returncode == 0, log
@@ -155,6 +155,18 @@ def main():
         assert code_without_library_lines(reunpacked / 'src/窗口程序集_启动窗口.txt') == SOURCE.strip(), arch
     assert packed['Win32'].read_bytes() == packed['x64'].read_bytes()
     report['roundtrip'] = 'Win32/x64 identical'
+
+    # 旧工作进程会把包装文件当成 PE 加载；主程序须明确报告协议不匹配，而非 193 加载错误。
+    if args.legacy_worker:
+        folder = output / 'old-worker-unpack'
+        folder.mkdir()
+        app = shutil.copy2(tools['x64'], folder / 'e-packager.exe')
+        shutil.copy2(args.legacy_worker, folder / 'e-packager-x86.exe')
+        run([app, 'unpack', packed['Win32'], folder / 'out', '--e-dir', e_dir], folder / 'unpack.log', cwd=folder)
+        runtime_log = (folder / 'e-packager.log').read_bytes()
+        assert b'property_worker_protocol_mismatch' in runtime_log, folder
+        assert b'LoadLibraryEx failed (Win32 error=193)' not in runtime_log, folder
+        report['old-worker-metadata'] = 'protocol_mismatch'
 
     # 4. 可选：交给真实 IDE 编译，命令编号或参数数错误会导致编译失败。
     if args.autolinker_test and args.ide:

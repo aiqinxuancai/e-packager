@@ -1,4 +1,5 @@
 ﻿#include "FormControlPropertyBridge.h"
+#include "ComWrapperLibrary.h"
 #include "PathHelper.h"
 #include "ELanguageEnvironment.h"
 #include "SupportLibraryMetadataCodec.h"
@@ -22,6 +23,15 @@ using Clock = std::chrono::steady_clock;
 long long ElapsedUs(Clock::time_point start)
 {
     return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+}
+
+// 协议 1 的工作进程会把 COM 包装描述文件当成 PE 加载，只能返回误导性的 193 错误。
+bool RequiresComWrapperProtocol(const json& request)
+{
+    const auto operation = request.value("operation", std::string());
+    if (operation == "library_dump") return true;
+    return operation == "library_metadata" &&
+        com_wrapper_library::IsWrapperLibraryFile(Utf8PathToPath(request.value("path", std::string())));
 }
 
 json ReadMessage(const std::filesystem::path& path)
@@ -208,8 +218,8 @@ public:
                 if (protocol < 1 || protocol > kWorkerProtocol)
                     throw std::runtime_error("property_worker_protocol_mismatch: update e-packager-x86.exe");
             }
-            if (protocol == 1 && request.at("operation") == "library_dump") {
-                error = "property_worker_protocol_mismatch: COM dump requires updated e-packager-x86.exe";
+            if (protocol == 1 && RequiresComWrapperProtocol(request)) {
+                error = "property_worker_protocol_mismatch: COM wrapper library requires updated e-packager-x86.exe";
                 return false;
             }
             if (protocol == 1 && request.contains("data") && request.at("data").is_binary()) {
