@@ -16,6 +16,8 @@
 namespace e2txt {
 namespace {
 using json = nlohmann::json;
+// 协议 1 使用字节数组，协议 2 支持 CBOR 字节串和 COM 接口导出。
+constexpr int kWorkerProtocol = 2;
 using Clock = std::chrono::steady_clock;
 long long ElapsedUs(Clock::time_point start)
 {
@@ -57,6 +59,8 @@ json ProcessRequest(const json& request, WorkerContext& context)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     json response;
     try {
+        if (request.at("operation") == "protocol")
+            return {{"ok", true}, {"version", kWorkerProtocol}};
         const auto directory = request.value("e_directory", std::string());
         if (!directory.empty() && directory != context.explicitDirectory) {
             std::string error;
@@ -64,6 +68,15 @@ json ProcessRequest(const json& request, WorkerContext& context)
                 throw std::runtime_error(error);
             }
             context.explicitDirectory = directory;
+        }
+        if (request.at("operation") == "library_dump") {
+            support_library_public_info::PublicInfoText output;
+            std::string error;
+            response["ok"] = support_library_public_info::ReadPublicInfoText(
+                Utf8PathToPath(request.at("path").get<std::string>()), output, error);
+            response["output"] = output;
+            response["error"] = error;
+            return response;
         }
         if (request.at("operation") == "library_metadata") {
             support_library_public_info::LibraryMetadata metadata;
@@ -104,20 +117,25 @@ json ProcessRequest(const json& request, WorkerContext& context)
         } else if (operation == "decode") {
             std::vector<FormControlPropertyValue> values;
             FormControlPropertySemanticData semantic;
-            response["ok"] = codec.Decode(type, request.at("data"), request.at("form"),
+            response["ok"] = codec.Decode(type, ReadFormControlBytes(request.at("data")), request.at("form"),
                 request.at("unit"), values, &error, &semantic);
             response["values"] = values;
+            // 旧主程序只认识数组，回复格式与请求保持一致。
+            if (!request.at("data").is_binary()) {
+                for (auto& value : response["values"])
+                    value["binaryValue"] = ReadFormControlBytes(value.at("binaryValue"));
+            }
             response["semantic"] = semantic;
         } else if (operation == "apply") {
             std::vector<std::uint8_t> data;
-            response["ok"] = codec.Apply(type, request.at("data"), request.at("form"),
+            response["ok"] = codec.Apply(type, ReadFormControlBytes(request.at("data")), request.at("form"),
                 request.at("unit"), request.at("attributes"), data, &error,
                 request.at("children").get<std::vector<FormControlPropertyXmlNode>>());
-            response["data"] = data;
+            response["data"] = request.at("data").is_binary() ? json::binary(std::move(data)) : json(data);
         } else if (operation == "rebuildable") {
             // 重建与比较在同一请求内完成，避免为每个控件额外往返传输属性数据。
             std::string reason;
-            response["rebuildable"] = codec.CanRebuildFromXml(type, request.at("data"), request.at("form"),
+            response["rebuildable"] = codec.CanRebuildFromXml(type, ReadFormControlBytes(request.at("data")), request.at("form"),
                 request.at("unit"), request.at("attributes"),
                 request.at("children").get<std::vector<FormControlPropertyXmlNode>>(), &reason);
             response["reason"] = reason;
@@ -182,16 +200,25 @@ public:
         workerUs = 0;
         try {
             if (process.value && WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) Stop();
-            if (!process.value) Start();
-            pipe.SetDeadline(GetTickCount64() + 30000);
-            // 每次响应包含递增编号，杜绝超时/崩溃后复用旧响应。
-            const auto sequence = ++requestNumber;
-            pipe.Write(json::to_cbor(json{{"sequence", sequence}, {"request", request}}));
-            const auto result = json::from_cbor(pipe.Read());
-            workerUs = result.value("worker_us", 0LL);
-            if (result.at("sequence").get<unsigned long long>() != sequence)
-                throw std::runtime_error("property_worker_response_mismatch");
-            response = result.at("response");
+            if (!process.value) {
+                Start();
+                // 旧工作进程对未知操作返回错误，不会退出。每次重启后重新协商。
+                const auto hello = Exchange({{"operation", "protocol"}});
+                protocol = hello.value("ok", false) ? hello.at("version").get<int>() : 1;
+                if (protocol < 1 || protocol > kWorkerProtocol)
+                    throw std::runtime_error("property_worker_protocol_mismatch: update e-packager-x86.exe");
+            }
+            if (protocol == 1 && request.at("operation") == "library_dump") {
+                error = "property_worker_protocol_mismatch: COM dump requires updated e-packager-x86.exe";
+                return false;
+            }
+            if (protocol == 1 && request.contains("data") && request.at("data").is_binary()) {
+                auto legacy = request;
+                legacy["data"] = ReadFormControlBytes(request.at("data"));
+                response = Exchange(legacy);
+            } else {
+                response = Exchange(request);
+            }
             return true;
         } catch (const std::exception& exception) {
             error = exception.what();
@@ -216,6 +243,19 @@ public:
     DWORD Pid() const { return pid; }
     long long WorkerUs() const { return workerUs; }
 private:
+    json Exchange(const json& request)
+    {
+        pipe.SetDeadline(GetTickCount64() + 30000);
+        // 每次响应包含递增编号，杜绝超时或崩溃后复用旧响应。
+        const auto sequence = ++requestNumber;
+        pipe.Write(json::to_cbor(json{{"sequence", sequence}, {"request", request}}));
+        auto result = json::from_cbor(pipe.Read());
+        workerUs = result.value("worker_us", 0LL);
+        if (result.at("sequence").get<unsigned long long>() != sequence)
+            throw std::runtime_error("property_worker_response_mismatch");
+        return std::move(result.at("response"));
+    }
+
     void Start()
     {
         const auto worker = FindWorker();
@@ -247,6 +287,7 @@ private:
     }
     Handle process, job;
     WorkerMessagePipe pipe;
+    int protocol = 1;
     unsigned long long requestNumber = 0;
     DWORD pid = 0;
     long long workerUs = 0;

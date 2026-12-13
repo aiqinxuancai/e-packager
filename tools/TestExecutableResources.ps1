@@ -215,6 +215,19 @@ Invoke-Tool $x86 @('pack',$workspace,$nativeSource)
 Invoke-Tool $x86 (@('compile',$nativeSource,(Join-Path $root 'from-e.exe'),'--exe-config',$configPath) + $common)
 Assert-Icon (Join-Path $root 'from-e.exe') 4
 
+$symbols.programHeader.supportLibraryInfo = @($symbols.programHeader.supportLibraryInfo) + @('icon-regression-mismatch')
+Write-Json $symbolMap.FullName $symbols
+foreach ($arch in @('x86','x64')) {
+    $tool = if ($arch -eq 'x86') { $x86 } else { $x64 }
+    $packed = Join-Path $root "$arch-icon-mismatch.e"
+    $unpacked = Join-Path $root "$arch-icon-mismatch"
+    Invoke-Tool $tool @('pack',$workspace,$packed)
+    Invoke-Tool $tool @('unpack',$packed,$unpacked,'--main-only','--no-tool-output')
+    $actual = Get-Content -LiteralPath (Join-Path $unpacked 'project\.native_symbol_map.json') -Raw | ConvertFrom-Json
+    Assert ($actual.programHeader.icon -ceq $symbols.programHeader.icon) "${arch}: native icon changed when support library metadata differed"
+    Assert (-not (@($actual.programHeader.supportLibraryInfo) -ccontains 'icon-regression-mismatch')) "${arch}: support library metadata mismatch was not exercised"
+}
+
 foreach ($arch in @('x86','x64')) {
     $tool = if ($arch -eq 'x86') { $x86 } else { $x64 }
     $gui = Join-Path $root "$arch-window.exe"

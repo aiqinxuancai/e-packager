@@ -34,6 +34,7 @@ private:
 	void Release() noexcept;
 
 	std::unique_lock<std::mutex> m_lock;
+	HMODULE m_module = nullptr;
 	const LIB_INFO* m_info = nullptr;
 	DWORD_PTR m_cookie = 0;
 	bool m_comInitialized = false;

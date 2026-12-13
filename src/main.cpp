@@ -1,4 +1,5 @@
 ﻿#include <cstdlib>
+#include <corecrt_startup.h>
 #include <Windows.h>
 
 #include <algorithm>
@@ -34,6 +35,7 @@
 #include "SourcePreflightValidator.h"
 #include "SourceValidationCommand.h"
 #include "SupportLibraryPublicInfo.h"
+#include "ComWrapperLibrary.h"
 #include "UpdateCheck.h"
 #include "WorkspaceProjectSupport.h"
 #include "WorkspaceUpdate.h"
@@ -99,8 +101,8 @@ bool IsSupportLibraryFileExtension(const std::filesystem::path& path)
 	std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char ch) {
 		return static_cast<char>(std::tolower(ch));
 	});
-	// .npk/.opk 为 COM/OCX 包装支持库，由易语言运行库生成与原生支持库相同的接口表。
-	return extension == ".fne" || extension == ".fnr" || extension == ".dll" || extension == ".npk" || extension == ".opk";
+	return extension == ".fne" || extension == ".fnr" || extension == ".dll" ||
+		com_wrapper_library::IsWrapperLibraryFile(path);
 }
 
 std::filesystem::path BuildDefaultSupportLibraryDumpOutputPath(const std::filesystem::path& inputPath)
@@ -2381,15 +2383,26 @@ int RunVerifyRoundTrip(
 	return PrintStringResult("verify-roundtrip", 0, compareSummary.c_str());
 }
 
+// 全局选项过滤保留原始 argv 指针。按原位置取宽字符路径，避免进入 InitCtl 前丢失字符。
+std::filesystem::path SupportLibraryArgumentPath(const char* argument)
+{
+	if (!__wargv && _configure_wide_argv(_crt_argv_unexpanded_arguments) != 0)
+		throw std::runtime_error("wide_command_line_unavailable");
+	for (int i = 1; i < __argc; ++i) {
+		if (__argv[i] == argument) return ResolveAbsolutePath(__wargv[i]);
+	}
+	throw std::runtime_error("support_library_argument_missing");
+}
+
 int RunSupportLibraryDump(const char* inputPath, const char* outputPath = nullptr)
 {
-	const std::filesystem::path effectiveInputPath = ResolveAbsolutePath(std::filesystem::path(inputPath));
+	const std::filesystem::path effectiveInputPath = SupportLibraryArgumentPath(inputPath);
 	if (!IsSupportLibraryFileExtension(effectiveInputPath)) {
 		return PrintStringResult("decrypt-fne", -1, "support_library_file_type_unsupported");
 	}
 
 	const std::filesystem::path requestedOutputPath =
-		outputPath == nullptr ? std::filesystem::path() : ResolveAbsolutePath(std::filesystem::path(outputPath));
+		outputPath == nullptr ? std::filesystem::path() : SupportLibraryArgumentPath(outputPath);
 	const std::filesystem::path effectiveOutputPath =
 		ResolveSupportLibraryDumpOutputPath(effectiveInputPath, requestedOutputPath);
 
@@ -2430,10 +2443,10 @@ void PrintUsage()
 	std::cout << Utf8Literal(u8"  通用选项：--e-dir <易语言目录> 或 --e-dir=<目录>，目录须包含 lib、static_lib、ecom；普通解包/回包仅从指定目录的 lib 加载支持库。") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager                           # 封包当前项目到 .\\pack\\<info.json sourceFileName>") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager <input.e|input.ec> [--password <text>] [--main-only] [--no-tool-output]       # 拆包 .e/.ec 文件到同目录下同名文件夹（拖放直接打开）") << std::endl;
-	std::cout << Utf8Literal(u8"  e-packager <input.fne>               # 导出支持库公开接口到同目录 .txt（仅 Win32 版可用）") << std::endl;
+	std::cout << Utf8Literal(u8"  e-packager <input.fne|input.npk|input.opk>          # 导出支持库公开接口到同目录 .txt") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager unpack <input.e|input.ec> <output-dir> [--password <text>] [--main-only] [--no-tool-output]    # 拆包到指定目录") << std::endl;
 	std::cout << Utf8Literal(u8"       --no-tool-output 不复制封包工具到解包目录及依赖模块目录；默认写出 tool/e-packager.exe。") << std::endl;
-	std::cout << Utf8Literal(u8"  e-packager decrypt-fne <input.fne> [output.txt]      # 导出支持库公开接口单文件（仅 Win32 版可用）") << std::endl;
+	std::cout << Utf8Literal(u8"  e-packager decrypt-fne <input.fne|input.npk|input.opk> [output.txt]  # COM 包装库需易语言安装，x64 版需配套 Win32 工作进程") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager pack <input-dir> <output.e|output.ec> [--password <text>] [--compile-check ...]  # 封包，可选 AutoLinker 无头编译确认") << std::endl;
 	std::cout << Utf8Literal(u8"       --compile-check [--eide <e.exe>] [--compile-target auto|win_exe|win_console_exe|win_dll|ecom] [--compile-static] [--compile-timeout <seconds>]") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager validate <input-dir> [--level editable|semantic|compile] [--diagnostics text|json] [--eide <e.exe>]  # 分级验证：可编辑回包、静态语义、IDE 实际编译") << std::endl;
@@ -2926,7 +2939,7 @@ int MainImpl(int argc, char* argv[])
 	ConfigureConsoleForUtf8();
 	// 编译器派生的解码进程属于同一次运行，只追加日志。
 	if (argc > 1 && std::string_view(argv[1]) == "--log-worker") {
-		for (int index = 1; index < argc; ++index) argv[index] = argv[index + 1];
+		++argv;  // 保留 CRT 原始参数表，便于还原宽字符路径。
 		--argc;
 	} else {
 		runtime_logger::BeginSession();

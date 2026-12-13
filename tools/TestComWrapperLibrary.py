@@ -30,6 +30,12 @@ SOURCE = '''.版本 2
 媒体 ＝ 列表.取媒体 (0)
 控制.播放项目 (媒体)
 控制.暂停 ()
+控制.当前位置 ＝ 1.5
+输出调试文本 (控制.当前位置)
+输出调试文本 (控制.当前位置文本)
+输出调试文本 (媒体.媒体名称)
+媒体.媒体名称 ＝ “测试”
+输出调试文本 (媒体.源图像宽度)
 输出调试文本 (控制.是否为空 ())
 '''
 
@@ -73,6 +79,8 @@ def main():
     parser.add_argument('--e-dir', required=True, help='包含 lib\\wmp9.npk 与 lib\\com.run 的易语言安装目录')
     parser.add_argument('--output', required=True, help='必须为不存在的新目录')
     parser.add_argument('--autolinker-test', help='可选：AutoLinkerTest.exe，用于真实 IDE 无头编译')
+    parser.add_argument('--legacy-worker', type=Path, help='可选：旧版 Win32 工具，用于验证协议兼容性')
+    parser.add_argument('--legacy-host', type=Path, help='可选：旧版 x64 工具，用于验证协议兼容性')
     parser.add_argument('--ide', help='可选：易语言 IDE 主程序')
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
@@ -82,18 +90,52 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     report = {}
 
-    # 1. Win32 直接导出接口表；x64 无法加载 x86 运行库，返回与原生 FNE 相同的错误。
+    # 1. Win32 直接读取，x64 经工作进程导出相同的接口表。
     dump = output / 'wmp9.txt'
     run([tools['Win32'], 'decrypt-fne', e_dir / 'lib/wmp9.npk', dump, '--e-dir', e_dir], output / 'dump.Win32.log')
     report['dump'] = validate_dump(dump.read_text(encoding='utf-8-sig').replace('\r\n', '\n'))
-    result = run([tools['x64'], 'decrypt-fne', e_dir / 'lib/wmp9.npk', output / 'wmp9.x64.txt', '--e-dir', e_dir],
-                 output / 'dump.x64.log', expect_success=False)
-    assert b'LoadLibraryEx failed (Win32 error=193)' in result.stdout + result.stderr
+    dump64 = output / 'wmp9.x64.txt'
+    run([tools['x64'], 'decrypt-fne', e_dir / 'lib/wmp9.npk', dump64, '--e-dir', e_dir], output / 'dump.x64.log')
+    assert dump.read_bytes() == dump64.read_bytes()
+    # 路径需独立于支持库的 ANSI 文本转码，输出路径也允许包含当前代码页以外的字符。
+    named = output / '中文路径.npk'
+    shutil.copy2(e_dir / 'lib/wmp9.npk', named)
+    for arch, tool in tools.items():
+        path_dump = output / f'导出_\U0001f642_{arch}.txt'
+        run([tool, 'decrypt-fne', named, path_dump, '--e-dir', e_dir], output / f'path.{arch}.log')
+        assert f'文件路径：{named}' in path_dump.read_text(encoding='utf-8-sig')
+
 
     # 2. 新增包装库依赖：IDE 记录带扩展名的描述文件名。
     workspace = output / 'workspace'
     shutil.copy2(repo / 'eproj/e-window-exe-new-proj.e', output / 'original.e')
     run([tools['Win32'], 'unpack', output / 'original.e', workspace, '--e-dir', e_dir], output / 'unpack.log')
+    # 旧协议使用整数数组。用普通工程强制语义回包，验证两个方向的数据和元数据兼容。
+    if args.legacy_worker or args.legacy_host:
+        plain = output / 'plain'
+        shutil.copytree(workspace, plain)
+        (plain / 'src/.常量.txt').write_bytes('.版本 2\r\n\r\n.常量 协议测试, 123\r\n'.encode('utf-8-sig'))
+        baseline = output / 'baseline.e'
+        run([tools['x64'], 'pack', plain, baseline, '--e-dir', e_dir], output / 'baseline.log')
+        for label, host, worker in [('old-worker', tools['x64'], args.legacy_worker),
+                                    ('old-host', args.legacy_host, tools['Win32'])]:
+            if not host or not worker:
+                continue
+            folder = output / label
+            folder.mkdir()
+            app = shutil.copy2(host, folder / 'e-packager.exe')
+            shutil.copy2(worker, folder / 'e-packager-x86.exe')
+            target = folder / 'packed.e'
+            log = folder / 'pack.log'
+            run([app, 'pack', plain, target, '--e-dir', e_dir], log)
+            assert b'control_property_decode_failed' not in log.read_bytes(), log
+            assert target.read_bytes() == baseline.read_bytes(), log
+            if label == 'old-worker':
+                bad = run([app, 'decrypt-fne', e_dir / 'lib/wmp9.npk', folder / 'dump.txt', '--e-dir', e_dir],
+                          folder / 'dump.log', expect_success=False)
+                assert bad.returncode and b'property_worker_protocol_mismatch' in bad.stdout + bad.stderr
+            report[label] = 'ok'
+
     run([tools['Win32'], 'update', workspace, '--add-elib', 'wmp9.npk', '--e-dir', e_dir], output / 'update.log')
     module = json.loads((workspace / 'project/.module.json').read_text(encoding='utf-8-sig'))
     dependency = next(d for d in module['dependencies'] if d['fileName'].lower() == 'wmp9.npk')

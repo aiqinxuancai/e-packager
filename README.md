@@ -100,10 +100,11 @@ e-packager MyApp.e --no-tool-output
 e-packager unpack MyApp.e MyApp\ --password 123456
 e-packager pack MyApp\ MyApp.e --password 123456
 
-# 导出支持库公开接口（仅 Win32 版）
+# 导出传统 x86 支持库公开接口（使用 Win32 版）
 e-packager decrypt-fne MyLib.fne MyLib.txt
 # COM/OCX 包装支持库（.npk/.opk）与 IDE 一样由 lib\com.run / lib\ocx.run 生成接口表，需对应组件已注册
-e-packager decrypt-fne wmp9.npk wmp9.txt
+# x64 导出包装库接口时，请在同目录放置同版本的 e-packager-x86.exe
+e-packager decrypt-fne wmp9.npk wmp9.txt --e-dir "D:\易语言"
 ```
 
 ---

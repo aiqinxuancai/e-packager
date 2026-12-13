@@ -4,13 +4,14 @@
 #include "PathHelper.h"
 #include "RuntimeLogger.h"
 
-#include <objbase.h>
+#include "SupportLibraryRuntime.h"
+#include <Ole2.h>
+#pragma comment(lib, "ole32.lib")
 
 #include <algorithm>
 #include <array>
 #include <cwctype>
 #include <format>
-#include <vector>
 
 namespace com_wrapper_library {
 namespace {
@@ -34,22 +35,6 @@ std::wstring LowerExtension(const std::filesystem::path& path)
 const wchar_t* RuntimeFileName(const std::filesystem::path& wrapperPath)
 {
 	return LowerExtension(wrapperPath) == L".opk" ? L"ocx.run" : L"com.run";
-}
-
-// IDE 固定使用安装目录 lib 下的运行库，包装描述文件通常也位于该目录。
-// 工程旁的包装描述文件没有配套运行库，此时使用当前选定安装中的运行库。
-std::filesystem::path FindRuntime(const std::filesystem::path& wrapperPath)
-{
-	const wchar_t* runtimeName = RuntimeFileName(wrapperPath);
-	std::vector<std::filesystem::path> candidates { wrapperPath.parent_path() / runtimeName };
-	if (const auto installation = e_language_environment::GetInstallationDirectory(); !installation.empty()) {
-		candidates.push_back(installation / L"lib" / runtimeName);
-	}
-	for (const auto& candidate : candidates) {
-		std::error_code error;
-		if (std::filesystem::is_regular_file(candidate, error)) return candidate;
-	}
-	return {};
 }
 
 bool WideToAnsi(const std::wstring& text, std::string& out)
@@ -103,7 +88,9 @@ bool HasLibraryFormat(const LIB_INFO* info)
 void NotifyFreeLibData(const LIB_INFO* info, const DWORD_PTR cookie) noexcept
 {
 	__try {
-		info->m_pfnNotify(NL_FREE_LIB_DATA, cookie, 0);
+		if (support_library_runtime::CanCallNotify(info->m_pfnNotify)) {
+			info->m_pfnNotify(NL_FREE_LIB_DATA, cookie, 0);
+		}
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
 	}
@@ -154,8 +141,12 @@ void Session::Release() noexcept
 	if (m_info != nullptr && m_cookie != 0) NotifyFreeLibData(m_info, m_cookie);
 	m_info = nullptr;
 	m_cookie = 0;
+	if (m_module) {
+		FreeLibrary(m_module);
+		m_module = nullptr;
+	}
 	if (m_comInitialized) {
-		CoUninitialize();
+		OleUninitialize();
 		m_comInitialized = false;
 	}
 	if (m_lock.owns_lock()) m_lock.unlock();
@@ -172,13 +163,22 @@ bool Session::Load(const std::filesystem::path& wrapperPath, std::string& outErr
 		return false;
 	};
 
-	const auto runtimePath = FindRuntime(wrapperPath);
-	if (runtimePath.empty()) {
-		return fail("com_wrapper_runtime_not_found: " + WideToUtf8Text(RuntimeFileName(wrapperPath)));
-	}
-	// 与原生支持库相同：x64 无法加载 x86 运行库时返回同一错误文本，由调用方转交 x86 工作进程。
-	const HMODULE module = LoadLibraryExW(runtimePath.c_str(), nullptr, 0);
-	if (module == nullptr) {
+	// 包装文件仅提供描述数据，运行库始终取自选定的易语言安装。
+	const auto installation = e_language_environment::GetInstallationDirectory();
+	if (installation.empty()) return fail("com_wrapper_runtime_not_found: specify --e-dir");
+	const auto runtimePath = installation / L"lib" / RuntimeFileName(wrapperPath);
+	std::error_code ec;
+	const auto absolute = std::filesystem::absolute(wrapperPath, ec);
+	if (ec || !std::filesystem::is_regular_file(absolute, ec))
+		return fail("com_wrapper_not_found: " + PathToUtf8(wrapperPath));
+	std::string ansiPath;
+	if (!ToAnsiPath(absolute, ansiPath)) return fail("com_wrapper_path_not_ansi_compatible");
+	const auto hr = OleInitialize(nullptr);
+	m_comInitialized = SUCCEEDED(hr);
+	if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return fail("OleInitialize failed: " + std::to_string(hr));
+	m_module = LoadLibraryExW(runtimePath.c_str(), nullptr,
+		LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+	if (m_module == nullptr) {
 		const DWORD errorCode = GetLastError();
 		runtime_logger::Write(runtime_logger::Level::Warning,
 			"com_wrapper_runtime_load_failed: runtime=" + PathToUtf8(runtimePath) + ", " +
@@ -187,18 +187,10 @@ bool Session::Load(const std::filesystem::path& wrapperPath, std::string& outErr
 		SetLastError(errorCode);
 		return false;
 	}
-	// 运行库与原生支持库一样保持驻留，已发布的回调可能仍指向其代码。
-	const auto initCtl = reinterpret_cast<PFN_INIT_CTL>(GetProcAddress(module, "InitCtl"));
+	const auto initCtl = reinterpret_cast<PFN_INIT_CTL>(GetProcAddress(m_module, "InitCtl"));
 	if (initCtl == nullptr) {
 		return fail("com_wrapper_init_not_found: runtime=" + PathToUtf8(runtimePath));
 	}
-	std::string ansiPath;
-	if (!ToAnsiPath(wrapperPath, ansiPath)) {
-		return fail("com_wrapper_path_not_ansi_compatible");
-	}
-
-	// IDE 主线程已初始化 OLE，运行库读取已注册的类型库时依赖 COM 环境。
-	m_comInitialized = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
 	LIB_INFO* info = nullptr;
 	DWORD_PTR cookie = 0;
 	DWORD exceptionCode = 0;

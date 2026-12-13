@@ -5,14 +5,22 @@
 
 namespace support_library_runtime {
 
-// SDK 中窗口和菜单均使用属性表；菜单不一定带有 LDT_WIN_UNIT 标志。
-// 这里只判定成员表种类，属性表的长度和内存可读性由调用方校验。
-inline bool UsesPropertyTable(const LIB_DATA_TYPE_INFO& dataType)
+// COM 对象可能同时具有内部存储成员和公开属性；普通 FNE 仍按 SDK 的互斥规则判断。
+inline bool UsesPropertyTable(const LIB_DATA_TYPE_INFO& dataType, bool isCom = false)
 {
     return (dataType.m_dwState & LDT_ENUM) == 0 &&
         ((dataType.m_dwState & LDT_WIN_UNIT) != 0 ||
-         (dataType.m_nElementCount == 0 && dataType.m_pElementBegin == nullptr &&
+         ((isCom || (dataType.m_nElementCount == 0 && dataType.m_pElementBegin == nullptr)) &&
           dataType.m_nPropertyCount > 0 && dataType.m_pPropertyBegin != nullptr));
+}
+
+// 旧版 com.run 可能在普通读写堆上生成通知入口，此时仅复制静态表，不调用该入口。
+inline bool CanCallNotify(PFN_NOTIFY_LIB notify)
+{
+    MEMORY_BASIC_INFORMATION page{};
+    constexpr DWORD executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return notify && VirtualQuery(reinterpret_cast<const void*>(notify), &page, sizeof(page)) == sizeof(page) &&
+        page.State == MEM_COMMIT && !(page.Protect & PAGE_GUARD) && (page.Protect & executable) != 0;
 }
 
 // 统一调用支持库元数据入口，隔离异常并兼容旧式内存 PE 加载器。
