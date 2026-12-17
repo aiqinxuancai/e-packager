@@ -12295,9 +12295,14 @@ void WriteConstants(ByteWriter& writer, const std::vector<RestoreConstant>& cons
 			return;
 		}
 		if (StartsWith(valueText, "[") && EndsWith(valueText, "]")) {
-			// v1 仅保留格式，可继续扩展成完整日期解析。
-			out.WriteU8(kConstTypeText);
-			out.WriteBStr(std::make_optional(valueText));
+			// 与代码中的日期字面量同一语义：按日历严格解析为 OLE 日期值，非法日期直接报错。
+			double dateValue = 0.0;
+			if (!ParseSourceDateLiteral(valueText, dateValue)) {
+				if (outError) *outError = "invalid_date_constant: " + LocalTextToUtf8(constant.name + " = " + valueText);
+				return;
+			}
+			out.WriteU8(kConstTypeDate);
+			out.WriteDouble(dateValue);
 			return;
 		}
 		if (StartsWith(valueText, "“") && EndsWith(valueText, "”")) {

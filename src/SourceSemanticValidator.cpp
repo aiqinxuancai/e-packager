@@ -555,6 +555,7 @@ TypeInfo InferConstantType(const std::string& value)
 	if (text.size() >= 2 && text.front() == '"' && text.back() == '"') text = text.substr(1, text.size() - 2);
 	if (StartsWith(text, "“") && text.size() >= std::string("“”").size() && text.compare(text.size() - std::string("”").size(), std::string("”").size(), "”") == 0) return TypeInfo { .name = "文本型" };
 	if (text == "真" || text == "假") return TypeInfo { .name = "逻辑型" };
+	if (text.front() == '[' && text.back() == ']') return TypeInfo { .name = "日期时间型" };
 	if (text.front() == '{') return TypeInfo { .name = "字节集" };
 	char* end = nullptr;
 	(void)std::strtod(text.c_str(), &end);
