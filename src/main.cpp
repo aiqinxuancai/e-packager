@@ -653,8 +653,8 @@ bool RefreshDependencyArtifacts(
 	const size_t workerCount,
 	DependencyRefreshResult& outResult,
 	std::string& outError,
-	const bool compilerInput = false,
-	const bool copyToolExecutable = true)
+	const bool compilerInput,
+	const bool copyToolExecutable)
 {
 	outResult = {};
 	outError.clear();
@@ -891,6 +891,10 @@ int RunUpdate(const std::filesystem::path& inputDir, const workspace_update::Opt
 		return PrintStringResult("update", -1, error.c_str());
 	}
 
+	// 沿用解包目录的工具输出选择，刷新依赖时不向无工具目录写入程序副本。
+	std::error_code toolError;
+	const bool copyToolExecutable = std::filesystem::is_regular_file(
+		effectiveInputDir / "tool" / "e-packager.exe", toolError);
 	DependencyRefreshResult refreshResult;
 	if (!RefreshDependencyArtifacts(
 			workspaceSourcePath,
@@ -900,7 +904,9 @@ int RunUpdate(const std::filesystem::path& inputDir, const workspace_update::Opt
 			e2txt::ReadOptions {},
 			e2txt::kDefaultDependencyExportThreadCount,
 			refreshResult,
-			error)) {
+			error,
+			false,
+			copyToolExecutable)) {
 		return PrintStringResult("update", -1, error.c_str());
 	}
 

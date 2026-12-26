@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include <unordered_map>
+#include <unordered_set>
 
 #include <algorithm>
 #include <atomic>
@@ -209,7 +210,8 @@ std::unordered_map<std::int32_t, std::string> ReadNativeDisplayNames(
 	const std::vector<std::uint8_t>& bytes, const std::string& sourcePath);
 
 // 直接读取易模块公开接口，供未导出依赖目录时进行源码检查。
-bool ReadDependencyPublicHeader(const std::string& sourcePath, const Dependency& dependency, std::string& outText, bool resourcesOnly = false);
+bool ReadDependencyPublicHeader(const std::string& sourcePath, const Dependency& dependency,
+	std::string& outText, std::unordered_map<std::string, std::string>& structAliases, bool resourcesOnly = false);
 
 // 导出页面信息。
 struct Page {
@@ -504,6 +506,8 @@ struct GenerateOptions {
 	// 编译器读取易模块时保留已嵌入模块二进制的导入函数体。
 	// 普通拆包继续隐藏它们，避免把上游模块实现重复写入工作区。
 	bool includeImportedFunctions = false;
+	// 必须导出的程序集页和子程序编号，不受隐藏和导入判断的影响。
+	std::unordered_set<std::int32_t> requiredIds;
 	// 可选的支持库搜索目录。源码直接编译时由目标架构选择对应的 FNE 目录。
 	std::vector<std::filesystem::path> supportLibrarySearchDirectories;
 	// 置位后只在上面的目录中查找支持库，不回退到注册表/默认安装目录。
@@ -584,11 +588,14 @@ public:
 		Document& outDocument,
 		std::string* outError) const;
 	// 按内存中的 .e 二进制直接生成目录化工程包。
+	// workspace 是由该二进制解包出的目录，其中已有的页和子程序一定会导出，
+	// 旧版解包的目录不会因导出规则变化而失去对应的原生声明。
 	bool GenerateBundleFromBytes(
 		const std::vector<std::uint8_t>& inputBytes,
 		const std::string& sourcePath,
 		ProjectBundle& outBundle,
-		std::string* outError) const;
+		std::string* outError,
+		const ProjectBundle* workspace = nullptr) const;
 	bool GenerateText(const Document& document, std::string& outText, std::string* outError) const;
 	bool GenerateToFile(
 		const std::string& inputPath,

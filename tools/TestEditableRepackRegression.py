@@ -2,6 +2,7 @@
 import argparse
 import base64
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -9,7 +10,7 @@ import subprocess
 
 from TestMethodBlankLines import write
 from TestNativeIdentityRoundtrip import replace_expression
-from TestNativeReferenceRoundtrip import Indexer
+from TestNativeReferenceRoundtrip import Ast, Indexer
 
 
 SOURCE = '.版本 2\n\n.程序集 程序集1\n\n'
@@ -445,6 +446,64 @@ def check_data_bindings(run, root, seed):
     assert '返回 (1)' in (decoded / PAGE).read_text(encoding='utf-8-sig')
 
 
+def native_section(data, code):
+    offset = 8
+    while struct.unpack_from('<I', data, offset + 8)[0] != code:
+        offset += 100 + struct.unpack_from('<I', data, offset + 56)[0]
+    size = struct.unpack_from('<I', data, offset + 56)[0]
+    return bytes(data[offset + 100:offset + 100 + size])
+
+
+def native_classes(data):
+    # 程序段的类表：{编号: (名称, 基类编号)}。
+    raw, pos = native_section(data, 0x03007319), 8
+
+    def number():
+        nonlocal pos
+        pos += 4
+        return struct.unpack_from('<i', raw, pos - 4)[0]
+
+    def block():
+        nonlocal pos
+        size = number()
+        pos += size
+        return raw[pos - size:pos]
+
+    for _ in range(3):
+        block()
+    libraries = struct.unpack_from('<h', raw, pos)[0]
+    pos += 2
+    for _ in range(libraries):
+        block()
+    flags = number()
+    pos += 4 + (16 if flags & 1 else 0)
+    block()
+    block()
+    count = number() // 8
+    ids = struct.unpack_from(f'<{count}i', raw, pos)
+    pos += count * 8
+    result = {}
+    for ident in ids:
+        number()
+        base = number()
+        result[ident] = (block().rstrip(b'\0').decode('gbk'), base)
+        block()
+        block()
+        number()
+        block()
+    return result
+
+
+def add_retired_name(data, missing, name):
+    # 可丢失程序段保存已移除编号的 IDE 显示名。
+    previous = native_section(data, 0x05007319)
+    pos = 4 + struct.unpack_from('<I', previous)[0]
+    assert previous[pos:pos + 8] == bytes(8)
+    payload = struct.pack('<iii', missing, 0, 0) + name.encode('gbk') + b'\0'
+    replacement = previous[:pos] + struct.pack('<ii', 1, len(payload)) + payload + previous[pos + 8:]
+    return replace_expression(data, previous, replacement)
+
+
 def check_display_names(run, root, seed):
     work = root / 'display'
     run('unpack', seed, work, '--main-only')
@@ -459,18 +518,8 @@ def check_display_names(run, root, seed):
     missing = 0x0501ff21
     patched = expr.replace(struct.pack('<i', snapshot['localIds'][0]), struct.pack('<i', missing))
     data = replace_expression(src.read_bytes(), expr, patched)
-    # 可丢失程序段保存已移除编号的 IDE 显示名。
-    offset = 8
-    while struct.unpack_from('<I', data, offset + 8)[0] != 0x05007319:
-        offset += 100 + struct.unpack_from('<I', data, offset + 56)[0]
-    size = struct.unpack_from('<I', data, offset + 56)[0]
-    previous = data[offset + 100:offset + 100 + size]
-    pos = 4 + struct.unpack_from('<I', previous)[0]
-    assert previous[pos:pos + 8] == bytes(8)
-    payload = struct.pack('<iii', missing, 0, 0) + '失效标识'.encode('gbk') + b'\0'
-    replacement = previous[:pos] + struct.pack('<ii', 1, len(payload)) + payload + previous[pos + 8:]
     stale = root / 'stale.e'
-    stale.write_bytes(replace_expression(data, previous, replacement))
+    stale.write_bytes(add_retired_name(data, missing, '失效标识'))
     folder = root / 'stale'
     run('unpack', stale, folder, '--main-only')
     page = folder / PAGE
@@ -846,6 +895,301 @@ def check_library_ids(run, root, seed):
     assert 'native_reference_library_not_found' in output and 'source_preserved_unexamined' in output, output
 
 
+def check_arithmetic_chains(run, root, seed):
+    work = root / 'arithmetic'
+    run('unpack', seed, work, '--no-tool-output')
+    ops = ('×', '÷', '\\', '％', '＋', '－')
+    expressions = [f'36 {op} 3 {op} 2' for op in ops] + [
+        '1 ＋ 2 ＋ 3 － 4', '1 － 2 ＋ 3 ＋ 4', '1 ＋ (2 ＋ 3)',
+        '1 ＋ 2 × 3 × 4', '36 ÷ 3 × 2 × 4', '1 － -2 － 3',
+        # 这两个字的第二个字节分别是“\\”和“|”，后面的减号不是负号。
+        '乗 － 1 － 2', '1 － 亅 － -乗',
+    ]
+    source = START + '返回 (0)\n'
+    for i, expr in enumerate(expressions):
+        source += f'\n.子程序 算式{i}, 整数型\n.局部变量 乗, 整数型\n.局部变量 亅, 整数型\n\n返回 ({expr})\n'
+    write(work / PAGE, source)
+    run('pack', work, root / 'arithmetic.e')
+    view = root / 'arithmetic-view'
+    run('unpack', root / 'arithmetic.e', view, '--no-tool-output')
+
+    def shape(node):
+        if node[0] != 0x21:
+            return None
+        call = node[1]
+        assert call[1] == 0
+        return (call[2], *map(shape, call[6]))
+
+    expected = [(i, None, None, None) for i in range(15, 21)] + [
+        (20, (19, None, None, None), None), (19, (20, None, None), None, None),
+        (19, None, (19, None, None)), (19, None, (15, None, None, None)),
+        (15, (16, None, None), None, None), (20, None, None, None),
+        (20, None, None, None), (20, None, None, (21, None)),
+    ]
+    for i, wanted in enumerate(expected):
+        tree = Ast(base64.b64decode(method_snapshot(view, f'算式{i}')['expressionData'])).run()
+        actual = shape(tree[0][1][6][0])
+        assert actual == wanted, (expressions[i], actual, wanted)
+
+
+def check_updated_validation(run, root, seed):
+    work = root / 'updated-validation'
+    run('unpack', seed, work, '--no-tool-output')
+    image = root / 'one.png'
+    image.write_bytes(bytes.fromhex('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
+                                   '0000000d49444154789c6360f8cf500f0004010180a5c4c1c10000000049454e44ae426082'))
+    run('update', work, '--add-image', f'新增图片={image}')
+    # 两个架构都使用自建的公开接口，以便验证相同的参数约束。
+    manifest = work / 'project/.module.json'
+    doc = load(manifest)
+    metadata = work / 'elib/validation.txt'
+    metadata.parent.mkdir(exist_ok=True)
+    write(metadata, '[命令]\n.命令 接收单值或数组, 参数数=1, 命令索引=0\n'
+          '    .参数 数值, 整数型, 属性=接收任意类型\n'
+          '.命令 只接收数组, 参数数=1, 命令索引=1\n'
+          '    .参数 数值, 整数型, 属性=接收数组数据\n')
+    doc['dependencies'][0]['localWorkspace'] = 'elib/validation.txt'
+    write(manifest, json.dumps(doc, ensure_ascii=False))
+    page = work / PAGE
+    source = START + '接收数组 ({1, 2, 3})\n返回 (0)\n\n.子程序 接收数组\n.参数 数组值, 整数型, 数组\n'
+    write(page, source)
+    run('validate', work, '--level', 'semantic')
+    assert 'call_signature_mismatch' not in run('pack', work, root / 'updated-validation.e')
+    for arg in ('3', '{“文本”}', '1, 2'):
+        write(page, source.replace('{1, 2, 3}', arg))
+        assert 'call_signature_mismatch' in run('validate', work, '--level', 'semantic', expected=1)
+    variables = START.rstrip('\n') + '\n.局部变量 数组值, 整数型, , "2"\n\n'
+    write(page, variables + '接收单值或数组 (数组值)\n接收单值或数组 (3)\n只接收数组 (数组值)\n返回 (0)\n')
+    run('validate', work, '--level', 'semantic')
+    write(page, variables + '只接收数组 (1)\n返回 (0)\n')
+    assert 'call_signature_mismatch' in run('validate', work, '--level', 'semantic', expected=1)
+    write(page, START + '返回 (到整数 (&未声明的方法))\n')
+    assert 'address_of_target_not_found' in run('validate', work, '--level', 'semantic', expected=1)
+
+    # 失效的原生方法编号在可丢失段中仍有显示名，更新后只认当前仍存在的声明。
+    address = root / 'address'
+    run('unpack', seed, address, '--no-tool-output')
+    write(address / PAGE, START + '返回 (到整数 (&回调))\n\n.子程序 回调, 整数型\n\n返回 (1)\n')
+    original = root / 'address.e'
+    run('pack', address, original)
+    view = root / 'address-view'
+    run('unpack', original, view, '--main-only')
+    expr = base64.b64decode(method_snapshot(view)['expressionData'])
+    pointer = b'\x1e' + struct.pack('<i', method_snapshot(view, '回调')['id'])
+    missing = 0x0401ff21
+    assert expr.count(pointer) == 1
+    payload = replace_expression(original.read_bytes(), expr, expr.replace(pointer, b'\x1e' + struct.pack('<i', missing)))
+    stale = root / 'address-stale.e'
+    stale.write_bytes(add_retired_name(payload, missing, '回调'))
+    folder = root / 'address-stale'
+    run('unpack', stale, folder, '--no-tool-output')
+    run('update', folder, '--add-image', f'新增图片={image}')
+    assert any(r['kind'] == 'function' and r['id'] == missing for r in method_snapshot(folder)['identityReferences'])
+    run('validate', folder, '--level', 'semantic')
+    assert 'address_of_target_not_found' not in run('pack', folder, root / 'address-new.e')
+    page = folder / PAGE
+    write(page, page.read_text(encoding='utf-8-sig').replace('.子程序 回调', '.子程序 已改名'))
+    assert 'address_of_target_not_found' in run('validate', folder, '--level', 'semantic', expected=1)
+
+
+def check_sparse_commands(run, root, repo):
+    # 自制三条命令的 x86 库，中间一条登记了超长参数表。最后一条必须仍是 2 号。
+    fixture = root / 'command-table'
+    fixture.mkdir()
+    source = fixture / 'fixture.cpp'
+    write(source, r'''#include <Windows.h>
+#include <lib2.h>
+
+extern "C" __declspec(dllexport) PLIB_INFO WINAPI GetNewInf()
+{
+    static LIB_INFO info{};
+    static CMD_INFO commands[3]{};
+    info.m_dwLibFormatVer = LIB_FORMAT_VER;
+    info.m_szGuid = "29cb3aa0927b40a891b9c1acb92dcd56";
+    info.m_szName = "TestTable";
+    info.m_nMajorVersion = 1;
+    info.m_nCmdCount = 3;
+    info.m_pBeginCmdInfo = commands;
+    commands[0].m_szName = "First";
+    commands[1].m_szName = "Invalid";
+    commands[1].m_nArgCount = 100000000;
+    commands[2].m_szName = "Last";
+    return &info;
+}
+''')
+    vswhere = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
+    vs = subprocess.check_output([vswhere, '-latest', '-products', '*', '-requires',
+                                  'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+                                  '-property', 'installationPath', '-utf8'],
+                                 creationflags=subprocess.CREATE_NO_WINDOW).decode('utf-8-sig').strip()
+    vcvars = Path(vs) / 'VC/Auxiliary/Build/vcvars32.bat'
+    library = fixture / 'testtable.fne'
+    build = (f'call "{vcvars}" >nul && cl /nologo /LD /EHsc /std:c++20 /utf-8 /I"{repo / "elib"}" '
+             'fixture.cpp /Fe:testtable.fne /link /EXPORT:GetNewInf=_GetNewInf@0')
+    subprocess.run(build, shell=True, cwd=fixture, check=True, timeout=90, creationflags=subprocess.CREATE_NO_WINDOW)
+    for i in range(2):
+        target = fixture / f'dump{i}.txt'
+        run('dump-fne', library, target)
+        commands = [line for line in target.read_text(encoding='utf-8-sig').splitlines() if line.startswith('.命令 ')]
+        assert len(commands) == 2 and 'First' in commands[0] and '命令索引=0' in commands[0], commands
+        assert 'Last' in commands[1] and '命令索引=2' in commands[1], commands
+    assert (fixture / 'dump0.txt').read_bytes() == (fixture / 'dump1.txt').read_bytes()
+
+
+def check_imported_pages(run, root, seed):
+    # 公开基类和模块内部派生类均需导入，只有内部继承时不能把基类导出为工程页。
+    module = root / 'inheritance.ec'
+    work = root / 'inheritance'
+    run('unpack', seed, work, '--no-tool-output')
+    write(work / PAGE, START + '返回 (0)\n')
+    write(work / 'src/公开基类.txt', '.版本 2\n.程序集 公开基类, <对象>, 公开\n.子程序 读取, 整数型, 公开\n\n返回 (1)\n')
+    write(work / 'src/私有派生类.txt', '.版本 2\n.程序集 私有派生类, 公开基类\n.程序集变量 值, 整数型\n')
+    write(work / 'src/.数据类型.txt', '.版本 2\n.数据类型 公开结构, 公开\n    .成员 对象值, 私有派生类\n'
+          '.数据类型 私有结构\n    .成员 数值, 整数型\n'
+          '.数据类型 公开调用, 公开\n    .成员 数值, 整数型\n')
+    meta = work / 'project/_meta.json'
+    info = load(meta)
+    info['projectSubsystem'] = 'unknown'
+    info['systemInfo']['compileType'] = 1000
+    write(meta, json.dumps(info, ensure_ascii=False))
+    run('pack', work, module)
+    # IDE 只为有公开子程序的模块写入隐藏页，模块的私有结构不进入工程。
+    consumer = root / 'import-classes'
+    run('unpack', seed, consumer, '--no-tool-output')
+    run('update', consumer, '--add-ecom', module)
+    run('pack', consumer, root / 'import-classes.e')
+    code = native_section((root / 'import-classes.e').read_bytes(), 0x03007319)
+    assert '公开结构'.encode('gbk') in code
+    assert b'__HIDDEN_TEMP_MOD__' not in code and '私有结构'.encode('gbk') not in code
+    write(work / 'src/公开调用.txt', SOURCE.replace('程序集1', '公开调用') + '.子程序 模块取值, 整数型, 公开\n\n返回 (1)\n')
+    run('pack', work, module)
+
+    def pages(folder):
+        return {p.relative_to(folder): p.read_bytes() for p in (folder / 'src').rglob('*') if p.is_file()}
+
+    for tools in (False, True):
+        consumer = root / f'import-{tools}'
+        run('unpack', seed, consumer, *([] if tools else ['--no-tool-output']))
+        before = pages(consumer)
+        run('update', consumer, '--add-ecom', module)
+        copies = list((consumer / 'ecom').rglob('e-packager.exe'))
+        assert bool(copies) == tools, copies
+        assert (consumer / 'tool/e-packager.exe').exists() == tools
+        packed = root / f'import-{tools}.e'
+        run('pack', consumer, packed)
+        reopened = root / f'import-{tools}-view'
+        run('unpack', packed, reopened, '--no-tool-output')
+        assert before == pages(reopened), set(before) ^ set(pages(reopened))
+
+    # 与 IDE 写入的记录一致：普通程序集没有基类，模块的公开类以对象为基类。
+    data = packed.read_bytes()
+    classes = native_classes(data)
+    ids = {name: ident for ident, (name, _) in classes.items()}
+    assert classes[ids['__HIDDEN_TEMP_MOD__']][1] == 0, classes
+    assert classes[ids['公开基类']][1] == -1, classes
+    assert classes[ids['私有派生类']][1] == ids['公开基类'], classes
+    # 再次编辑和回包，模块的声明不增不减。公开结构与模块的程序集同名时，仍按原名使用。
+    text = START.rstrip('\n') + '\n.局部变量 值, 公开调用\n\n值.数值 ＝ 1\n返回 (值.数值)\n'
+    write(reopened / PAGE, text)
+    assert 'source_preserved' not in run('pack', reopened, root / 'import-again.e')
+    run('unpack', root / 'import-again.e', root / 'import-again', '--main-only')
+    assert text.strip() == (root / 'import-again' / PAGE).read_text(encoding='utf-8-sig').strip()
+    again = (root / 'import-again.e').read_bytes()
+    assert native_classes(again) == classes
+    code = native_section(again, 0x03007319)
+    assert code.count('公开结构'.encode('gbk')) == 1 and '私有结构'.encode('gbk') not in code
+
+    # 旧版回包会留下模块私有结构的副本，再次回包时去掉。工程自己的其它隐藏声明保留。
+    write(reopened / 'src/.数据类型.txt', '.版本 2\n.数据类型 私有结构\n    .成员 数值, 整数型\n'
+          '.数据类型 历史结构\n    .成员 数值, 整数型\n')
+    run('pack', reopened, root / 'leftover-visible.e')
+    leftover = (root / 'leftover-visible.e').read_bytes()
+    code = native_section(leftover, 0x03007319)
+    hidden = code
+    for name in ('私有结构', '历史结构'):
+        record = struct.pack('<I', len(name.encode('gbk'))) + name.encode('gbk')
+        assert hidden.count(bytes(4) + record) == 1
+        hidden = hidden.replace(bytes(4) + record, struct.pack('<i', 2) + record)
+    source = root / 'leftover.e'
+    source.write_bytes(replace_expression(leftover, code, hidden))
+    view = root / 'leftover-view'
+    run('unpack', source, view, '--no-tool-output')
+    assert '结构' not in (view / 'src/.数据类型.txt').read_text(encoding='utf-8-sig')
+    write(view / PAGE, text + "' 编辑\n")
+    run('pack', view, root / 'leftover-edited.e')
+    code = native_section((root / 'leftover-edited.e').read_bytes(), 0x03007319)
+    assert '历史结构'.encode('gbk') in code and '私有结构'.encode('gbk') not in code
+
+    # 旧版记录的模块编号范围可能不含其中的类。它们仍有隐藏标记，不能当成工程自己的类。
+    records = native_section(data, 0x0C007319)
+    pos = 24
+    for _ in range(2):
+        pos += 4 + struct.unpack_from('<i', records, pos)[0]
+    count = struct.unpack_from('<i', records, pos)[0] // 4
+    starts = struct.unpack_from(f'<{count}i', records, pos + 4)
+    changed = bytearray(records)
+    for index, start in enumerate(starts):
+        if start >> 24 == 0x49:
+            struct.pack_into('<i', changed, pos + 8 + count * 4 + index * 4, 0)
+    assert changed != records
+    narrowed = replace_expression(data, records, bytes(changed))
+    source = root / 'narrowed.e'
+    source.write_bytes(narrowed)
+    view = root / 'narrowed-view'
+    run('unpack', source, view, '--no-tool-output')
+    assert before == pages(view), set(before) ^ set(pages(view))
+
+    # 旧版解包的目录里已有公开基类这一页。先去掉派生类的隐藏标记，得到同样的页面，再换回原件和依赖记录。
+    flags = native_section(narrowed, 0x0B007319)
+    mark = struct.pack('<ii', ids['私有派生类'], 2)
+    assert flags.count(mark) == 1
+    source.write_bytes(replace_expression(narrowed, flags, flags.replace(mark, mark[:4] + bytes(4))))
+    folder = root / 'old-folder'
+    run('unpack', source, folder, '--no-tool-output')
+    assert {p.stem for p in set(pages(folder)) - set(before)} == {'公开基类', '私有派生类'}
+    meta = folder / 'project/_meta.json'
+    identities = folder / 'project/.native_source_map.json'
+    info, snapshots = load(meta), load(identities)
+    extra = next(i for i, item in enumerate(info['sourceFiles']) if item['logicalName'] == '私有派生类')
+    info['rootChildKeys'].remove(info['sourceFiles'][extra]['key'])
+    (folder / info['sourceFiles'][extra]['relativePath']).unlink()
+    del info['sourceFiles'][extra], snapshots[extra]
+    write(meta, json.dumps(info, ensure_ascii=False))
+    write(identities, json.dumps(snapshots, ensure_ascii=False))
+    (folder / 'project/.native_source.bin').write_bytes(data)
+    shutil.copyfile(reopened / 'project/.module.json', folder / 'project/.module.json')
+    write(folder / PAGE, START + "返回 (0)  ' 编辑\n")
+    target = root / 'old-folder.e'
+    run('pack', folder, target)
+    assert native_classes(target.read_bytes()) == classes
+
+
+def check_missing_library_text(run, root, seed):
+    # 没有支持库文本时，工程里的同名变量和类方法不能说明调用的就是它。
+    work = root / 'missing-library'
+    run('unpack', seed, work, '--no-tool-output')
+    write(work / 'src/脚本.txt', '.版本 2\n.程序集 脚本, <对象>\n.子程序 运行, 文本型, 公开\n.参数 名称, 文本型\n\n返回 (名称)\n')
+    source = START.rstrip('\n') + ('\n.局部变量 字符, 文本型\n\n字符 ＝ 字符 (65)\n'
+                                   '.如果真 (运行 (“a”, 真, 1) ＝ 真)\n.如果真结束\n返回 (0)\n')
+    write(work / PAGE, source)
+    manifest = work / 'project/.module.json'
+    doc = load(manifest)
+    doc['dependencies'][0].pop('localWorkspace', None)
+    write(manifest, json.dumps(doc, ensure_ascii=False))
+    output = run('validate', work, '--level', 'semantic')
+    assert 'call_target_not_callable' not in output and 'type_mismatch' not in output, output
+    write(work / PAGE, source.replace('字符 (65)', '脚本对象.不存在 ()').replace('.局部变量 字符, 文本型', '.局部变量 字符, 文本型\n.局部变量 脚本对象, 脚本'))
+    assert 'member_not_found' in run('validate', work, '--level', 'semantic', expected=1)
+    # 有支持库文本时仍要指出把变量当作命令。
+    metadata = work / 'elib/library.txt'
+    metadata.parent.mkdir(exist_ok=True)
+    write(metadata, '[命令]\n.命令 返回, 参数数=1, 命令索引=0\n    .参数 数值, 通用型, 属性=默认空\n')
+    doc['dependencies'][0]['localWorkspace'] = 'elib/library.txt'
+    write(manifest, json.dumps(doc, ensure_ascii=False))
+    write(work / PAGE, START.rstrip('\n') + '\n.局部变量 甲, 文本型\n\n甲 ＝ 甲 (65)\n返回 (0)\n')
+    assert 'call_target_not_callable' in run('validate', work, '--level', 'semantic', expected=1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
@@ -878,6 +1222,11 @@ def main():
             assert result.returncode == expected, evidence[-1]
             return raw.decode('utf-8-sig')
 
+        check_arithmetic_chains(run, root, seed)
+        check_updated_validation(run, root, seed)
+        check_sparse_commands(run, root, repo)
+        check_imported_pages(run, root, seed)
+        check_missing_library_text(run, root, seed)
         check_native_parse_failures(run, root, seed)
         check_flows(run, root, seed)
         check_module(run, root, seed)

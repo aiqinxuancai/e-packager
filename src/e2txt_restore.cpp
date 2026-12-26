@@ -2028,17 +2028,25 @@ private:
 			if (section == Section::Commands) {
 				std::string name = ExtractSupportLibraryTextName(line, ".命令 ");
 				if (!name.empty()) {
-					commandIndexesBySignature[line.substr(std::strlen(".命令 "))].push_back(
-						static_cast<std::int32_t>(commands.size()));
-					commands.push_back(TextCommandInfo {
+					TextCommandInfo command{
 						.name = std::move(name),
 						.memberOnly = line.find("分类=成员命令") != std::string::npos,
 						.hidden = line.find("隐藏") != std::string::npos,
-					});
+					};
 					for (const auto& field : SplitTopLevelCommaFields(line)) {
 						const std::string value = TrimAsciiCopy(field);
-						if (StartsWith(value, "返回值=")) commands.back().returnTypeName = value.substr(std::strlen("返回值="));
+						if (StartsWith(value, "返回值=")) command.returnTypeName = value.substr(std::strlen("返回值="));
+						// 导出时跳过了损坏条目，后续命令仍使用库中登记的编号。
+						std::int32_t index = -1;
+						if (StartsWith(value, "命令索引=") &&
+							TryParseInt32(value.substr(std::strlen("命令索引=")), index) &&
+							index >= 0 && index < 16384 && static_cast<size_t>(index) > commands.size()) {
+							commands.resize(static_cast<size_t>(index));
+						}
 					}
+					commandIndexesBySignature[line.substr(std::strlen(".命令 "))].push_back(
+						static_cast<std::int32_t>(commands.size()));
+					commands.push_back(std::move(command));
 				}
 				continue;
 			}
@@ -4310,16 +4318,15 @@ bool IsUnaryMinusContext(const std::string& text, const size_t pos)
 		return false;
 	}
 
-	size_t left = pos;
-	while (left > 0 && std::isspace(static_cast<unsigned char>(text[left - 1])) != 0) {
-		--left;
+	// 从头取前一个字符。汉字的第二个字节可能与“\”“|”相同，不能直接向前看一个字节。
+	char previous = 0;
+	for (size_t index = 0; index < pos; ++index) {
+		const auto byte = static_cast<BYTE>(text[index]);
+		if (std::isspace(byte) == 0) previous = text[index];
+		if (IsDBCSLeadByteEx(CP_ACP, byte) && index + 1 < pos) ++index;
 	}
-	if (left == 0) {
-		return true;
-	}
-
-	const char previous = text[left - 1];
-	return previous == '(' ||
+	return previous == 0 ||
+		previous == '(' ||
 		previous == ',' ||
 		previous == '+' ||
 		previous == '-' ||
@@ -4336,23 +4343,34 @@ bool IsUnaryMinusContext(const std::string& text, const size_t pos)
 		previous == '?';
 }
 
-bool TryFindTopLevelBinaryMinus(
+// 左结合运算只合并末尾连续的同种运算符，前面的混合运算交给首个参数递归解析。
+bool SplitNativeArithmeticChain(
 	const std::string& text,
-	size_t& outPos)
+	std::string_view operators,
+	std::vector<std::string>& parts,
+	char& selected)
 {
-	outPos = std::string::npos;
 	std::vector<size_t> positions;
-	if (!CollectTopLevelOperatorPositions(text, "-", positions)) {
-		return false;
-	}
-
-	for (auto it = positions.rbegin(); it != positions.rend(); ++it) {
-		if (!IsUnaryMinusContext(text, *it)) {
-			outPos = *it;
-			return true;
+	for (const char op : operators) {
+		std::vector<size_t> found;
+		if (!CollectTopLevelOperatorPositions(text, std::string_view(&op, 1), found)) return false;
+		for (const size_t pos : found) {
+			if (op != '-' || !IsUnaryMinusContext(text, pos)) positions.push_back(pos);
 		}
 	}
-	return false;
+	if (positions.empty()) return false;
+	std::sort(positions.begin(), positions.end());
+	selected = text[positions.back()];
+	auto first = positions.end() - 1;
+	while (first != positions.begin() && text[*(first - 1)] == selected) --first;
+	parts.clear();
+	size_t begin = 0;
+	for (; first != positions.end(); ++first) {
+		parts.push_back(TrimAsciiCopy(text.substr(begin, *first - begin)));
+		begin = *first + 1;
+	}
+	parts.push_back(TrimAsciiCopy(text.substr(begin)));
+	return true;
 }
 
 std::string ExtractReusableObjectMethodKey(const std::string& code)
@@ -5069,37 +5087,14 @@ bool TryEncodeNativeOperatorExpression(
 			methodReferences, variableReferences, constantReferences, outError, statement);
 	}
 
-	size_t binaryMinusPos = std::string::npos;
-	const bool hasMinus = TryFindTopLevelBinaryMinus(expression, binaryMinusPos);
-	std::vector<size_t> plusPositions;
-	CollectTopLevelOperatorPositions(expression, "+", plusPositions);
-	if (!plusPositions.empty() && (!hasMinus || plusPositions.back() > binaryMinusPos)) {
-		const size_t pos = plusPositions.back();
-		parts = { TrimAsciiCopy(expression.substr(0, pos)), TrimAsciiCopy(expression.substr(pos + 1)) };
-		return TryEncodeNativeOperatorCall(19, parts, context, writer, methodReferences, variableReferences, constantReferences, outError, statement);
-	}
-	if (hasMinus) {
-		std::vector<std::string> minusParts;
-		minusParts.push_back(TrimAsciiCopy(expression.substr(0, binaryMinusPos)));
-		minusParts.push_back(TrimAsciiCopy(expression.substr(binaryMinusPos + 1)));
-		return TryEncodeNativeOperatorCall(20, minusParts, context, writer, methodReferences, variableReferences, constantReferences, outError, statement);
-	}
-
-		size_t multiplicativePosition = std::string::npos;
-	std::int32_t multiplicativeMethod = 0;
-	constexpr std::array<std::string_view, 4> multiplicativeTokens = { "*", "/", "\\", "%" };
-	for (size_t index = 0; index < multiplicativeTokens.size(); ++index) {
-		std::vector<size_t> positions;
-		CollectTopLevelOperatorPositions(expression, multiplicativeTokens[index], positions);
-		if (!positions.empty() && (multiplicativePosition == std::string::npos || index >= 2 || positions.back() > multiplicativePosition)) {
-			multiplicativePosition = positions.back();
-			multiplicativeMethod = 15 + static_cast<std::int32_t>(index);
-		}
-	}
-	if (multiplicativePosition != std::string::npos) {
-		parts = { TrimAsciiCopy(expression.substr(0, multiplicativePosition)),
-			TrimAsciiCopy(expression.substr(multiplicativePosition + 1)) };
-		return TryEncodeNativeOperatorCall(multiplicativeMethod, parts, context, writer,
+	// 与解包的 TryGetOperatorInfo 一致，求余、整除各自成级，乘除同级。
+	constexpr std::array<std::string_view, 4> levels = { "+-", "%", "\\", "*/" };
+	constexpr std::string_view arithmetic = "*/\\%+-";
+	for (const auto level : levels) {
+		char op = 0;
+		if (!SplitNativeArithmeticChain(expression, level, parts, op)) continue;
+		const auto method = 15 + static_cast<std::int32_t>(arithmetic.find(op));
+		return TryEncodeNativeOperatorCall(method, parts, context, writer,
 			methodReferences, variableReferences, constantReferences, outError, statement);
 	}
 
@@ -9356,6 +9351,125 @@ bool HasUnexaminedReference(const RestoreMethod& method, const std::string& name
 	return false;
 }
 
+bool IsInDefinedRanges(const RestoreDependencyInfo& dependency, const std::int32_t id)
+{
+	const auto group = [](const std::int32_t value) {
+		const auto type = epl_system_id::GetType(value);
+		return type == epl_system_id::kTypeStaticClass || type == epl_system_id::kTypeFormClass
+			? epl_system_id::kTypeClass : type;
+	};
+	const auto number = id & epl_system_id::kMaskNum;
+	return std::any_of(dependency.definedIds.begin(), dependency.definedIds.end(), [&](const auto& range) {
+		const auto first = range.start & epl_system_id::kMaskNum;
+		return group(range.start) == group(id) && number >= first && number < first + range.count;
+	});
+}
+
+// 模块的私有结构、空的私有类和没有子程序的隐藏页只在解析模块声明时需要，IDE 不把它们写入工程。
+// 没有被引用的在此去掉，否则每次回包都会多出一份。optionalIds 是本次从模块带入、可以不写的声明。
+void RemoveUnusedModuleDeclarations(
+	RestoreDocumentModel& model,
+	const std::unordered_set<std::int32_t>& optionalIds)
+{
+	if (optionalIds.empty()) return;
+
+	// 旧版回包留下的副本不属于任何模块，名称和成员与这次带入的结构相同。其它隐藏声明仍属于工程。
+	std::unordered_map<std::int32_t, std::string> structNames;
+	for (const auto& item : model.structs) structNames.emplace(item.id, item.name);
+	const auto layout = [&](const RestoreStruct& item) {
+		std::string text = item.name;
+		for (const auto& member : item.members) {
+			// 副本引用的编号已经失效，结构按名称比较，类只比较种类。
+			const auto type = epl_system_id::GetType(member.dataType);
+			const auto name = structNames.find(member.dataType);
+			text += '\n' + member.name + '|' + std::to_string(member.attr) + '|' +
+				(name != structNames.end() ? name->second : std::to_string(
+					type == epl_system_id::kTypeStruct || type == epl_system_id::kTypeClass ? type : member.dataType));
+			for (const auto bound : member.arrayBounds) text += ',' + std::to_string(bound);
+		}
+		return text;
+	};
+	std::unordered_set<std::string> optionalLayouts;
+	for (const auto& item : model.structs)
+		if (optionalIds.contains(item.id)) optionalLayouts.insert(layout(item));
+	const auto isLeftover = [&](const RestoreStruct& item) {
+		return (item.attr & 0x2) != 0 && optionalLayouts.contains(layout(item)) &&
+			std::none_of(model.dependencies.begin(), model.dependencies.end(),
+				[&](const auto& dependency) { return IsInDefinedRanges(dependency, item.id); });
+	};
+
+	// 先列出可以去掉的声明及其引用的类型，再逐个排除仍被使用的。
+	std::unordered_set<std::int32_t> ownerClasses;
+	for (const auto& method : model.methods) ownerClasses.insert(method.ownerClass);
+	std::unordered_map<std::int32_t, std::vector<std::int32_t>> unused;
+	for (const auto& item : model.structs) {
+		if (!optionalIds.contains(item.id) && !isLeftover(item)) continue;
+		auto& types = unused[item.id];
+		for (const auto& member : item.members) types.push_back(member.dataType);
+	}
+	for (const auto& item : model.classes) {
+		if (optionalIds.contains(item.id) && item.vars.empty() && !ownerClasses.contains(item.id))
+			unused[item.id].push_back(item.baseClass);
+	}
+	if (unused.empty()) return;
+
+	std::vector<std::int32_t> pending;
+	const auto use = [&](const std::int32_t id) {
+		if (unused.contains(id)) pending.push_back(id);
+	};
+	const auto useVariables = [&](const std::vector<RestoreVariable>& variables) {
+		for (const auto& variable : variables) use(variable.dataType);
+	};
+	for (const auto& item : model.classes) {
+		if (unused.contains(item.id)) continue;
+		use(item.baseClass);
+		useVariables(item.vars);
+	}
+	for (const auto& item : model.structs)
+		if (!unused.contains(item.id)) useVariables(item.members);
+	useVariables(model.globals);
+	for (const auto& item : model.dlls) {
+		use(item.returnType);
+		useVariables(item.params);
+	}
+	for (const auto& item : model.methods) {
+		use(item.returnType);
+		useVariables(item.params);
+		useVariables(item.locals);
+		// 成员访问等指令直接记录类型编号。
+		for (size_t offset = 0; offset + sizeof(std::int32_t) <= item.expressionData.size(); ++offset) {
+			std::int32_t id = 0;
+			std::memcpy(&id, item.expressionData.data() + offset, sizeof(id));
+			use(id);
+		}
+	}
+	while (!pending.empty()) {
+		const auto found = unused.find(pending.back());
+		pending.pop_back();
+		if (found == unused.end()) continue;
+		const auto types = std::move(found->second);
+		unused.erase(found);
+		for (const auto type : types) use(type);
+	}
+
+	const auto isUnused = [&](const auto& item) { return unused.contains(item.id); };
+	std::erase_if(model.structs, isUnused);
+	std::erase_if(model.classes, isUnused);
+	for (auto& dependency : model.dependencies) {
+		std::vector<RestoreDependencyInfo::DefinedIdRange> kept;
+		for (const auto& range : dependency.definedIds) {
+			kept.push_back({ range.start, 0 });
+			for (std::int32_t index = 0; index < range.count; ++index) {
+				if (!unused.contains(range.start + index)) ++kept.back().count;
+				else if (kept.back().count == 0) ++kept.back().start;
+				else kept.push_back({ range.start + index + 1, 0 });
+			}
+			if (kept.back().count == 0) kept.pop_back();
+		}
+		dependency.definedIds = std::move(kept);
+	}
+}
+
 bool BuildRestoreModel(
 	const Document& document,
 	const ProjectBundle* bundle,
@@ -9630,6 +9744,8 @@ bool BuildRestoreModel(
 	}
 
 	std::vector<std::string> unresolvedTypeNames;
+	std::string missingModuleLibraries;
+	std::unordered_set<std::int32_t> optionalModuleIds;
 	auto ensureTypeId = [&](const std::string& rawTypeName) -> std::int32_t {
 		const std::string typeName = TypeResolver::NormalizeTypeName(rawTypeName);
 		if (typeName.empty()) {
@@ -10290,7 +10406,9 @@ bool BuildRestoreModel(
 				binding.memoryAddress = snapshot->classMemoryAddress;
 			}
 			if (binding.baseClass == 0) {
-				binding.baseClass = snapshot->baseClass;
+				// 既有模块保留原来的编号映射。新导入的类已展开继承的公开方法，
+				// 与 IDE 一样以对象为基类，不能把模块内的基类编号直接带入宿主。
+				binding.baseClass = (preserveDefinedIds || snapshot->baseClass == 0) ? snapshot->baseClass : -1;
 			}
 			const auto parsedClassIt = dependencyClassByName.find(className);
 			const ParsedClassDef* parsedClass = parsedClassIt == dependencyClassByName.end() ? nullptr : parsedClassIt->second;
@@ -10339,7 +10457,9 @@ bool BuildRestoreModel(
 		importedDependencyStructBindings.reserve(importedDependencyStructIndices.size());
 		// 参数和隐藏类也会占用宿主编号，逐个记录实际导入的顶层声明，
 		// 仅合并连续的同类编号，不能由首项加声明数推算整个模块的范围。
-		const auto recordImportedId = [&](const std::int32_t id) {
+		const auto recordImportedId = [&](const std::int32_t id, const bool isPrivate = false) {
+			// 既有模块按原来的范围写入，范围以外的声明只在被引用时保留。
+			if (preserveDefinedIds ? !IsInDefinedRanges(dependency, id) : isPrivate) optionalModuleIds.insert(id);
 			if (preserveDefinedIds) return;
 			if (!dependency.definedIds.empty()) {
 				auto& last = dependency.definedIds.back();
@@ -10392,7 +10512,10 @@ bool BuildRestoreModel(
 					importedStructSymbol != nullptr && importedStructSymbol->memoryAddress != 0
 						? importedStructSymbol->memoryAddress
 						: (nativeSnapshot != nullptr ? nativeSnapshot->memoryAddress : 0);
-				item.name = importedStructSymbol ? importedStructSymbol->name : parsedStruct.name;
+				// 与程序集同名的公开结构在模块源码里使用别名，写入工程的仍是原名。
+				item.name = importedStructSymbol ? importedStructSymbol->name
+					: parsedStruct.isPublic && nativeSnapshot && !nativeSnapshot->symbolName.empty()
+					? nativeSnapshot->symbolName : parsedStruct.name;
 				item.comment = parsedStruct.comment;
 				item.attr = 0x2;
 				modelStructIndex = model.structs.size();
@@ -10406,7 +10529,7 @@ bool BuildRestoreModel(
 				importedStructSymbol,
 				nativeSnapshot,
 			});
-			recordImportedId(model.structs[modelStructIndex].id);
+			recordImportedId(model.structs[modelStructIndex].id, !parsedStruct.isPublic);
 		}
 
 		std::unordered_map<std::string, size_t> importedClassModelIndices;
@@ -10424,13 +10547,12 @@ bool BuildRestoreModel(
 			hiddenTemp.memoryAddress = hiddenNative != nullptr ? hiddenNative->memoryAddress : 0;
 			hiddenTemp.name = "__HIDDEN_TEMP_MOD__";
 			hiddenTemp.comment = "dependency hidden module";
-			if (hiddenNative != nullptr) {
-				hiddenTemp.baseClass = hiddenNative->baseClass;
-			}
+			// 普通程序集没有基类，与 IDE 写入的记录一致。
+			hiddenTemp.baseClass = hiddenNative != nullptr ? hiddenNative->baseClass : 0;
 			hiddenTemp.isHidden = true;
 			hiddenTempClassIndex = model.classes.size();
 			model.classes.push_back(std::move(hiddenTemp));
-			recordImportedId(model.classes.back().id);
+			recordImportedId(model.classes.back().id, true);
 		}
 		for (const auto& parsedClass : dependencyClasses) {
 			if (parsedClass.isFormClass || (!parsedClass.isPublic &&
@@ -10457,7 +10579,13 @@ bool BuildRestoreModel(
 			if (parsedClass.isUserClass || parsedClass.isFormClass) {
 				resolver.RegisterUserType(parsedClass.name, model.classes.back().id);
 			}
-			recordImportedId(model.classes.back().id);
+			recordImportedId(model.classes.back().id, !parsedClass.isPublic);
+		}
+		// 程序集不是类型。公开结构与它同名时，原名未被其它类型占用就仍可直接使用。
+		for (const auto& binding : importedDependencyStructBindings) {
+			const auto& item = model.structs[binding.modelStructIndex];
+			if (dependencyStructs[binding.parsedStructIndex].isPublic && resolver.ResolveTypeId(item.name) == 0)
+				resolver.RegisterUserType(item.name, item.id);
 		}
 
 		// 外部模块可能已改名或删去旧接口；工程中的既有导入身份不能随之消失。
@@ -10491,6 +10619,7 @@ bool BuildRestoreModel(
 			model.classes.push_back(std::move(item));
 		}
 
+		bool unresolvedModuleType = false;
 		std::unordered_map<std::string, size_t> privateDependencyTypes;
 		std::vector<std::pair<const ParsedClassDef*, size_t>> privateDependencyClasses;
 		const auto resolveDependencyType = [&](const std::string& rawName) -> std::int32_t {
@@ -10499,8 +10628,11 @@ bool BuildRestoreModel(
 			if (const auto imported = privateDependencyTypes.find(name); imported != privateDependencyTypes.end())
 				return model.classes[imported->second].id;
 			const auto source = dependencyClassByName.find(name);
-			if (source == dependencyClassByName.end() || !source->second->isUserClass)
-				return ensureTypeId(rawName);
+			if (source == dependencyClassByName.end() || !source->second->isUserClass) {
+				const auto id = ensureTypeId(rawName);
+				if (id == 0 && !name.empty()) unresolvedModuleType = true;
+				return id;
+			}
 
 			// 私有类可出现在模块声明的类型布局里。只为该模块绑定其真实声明，
 			// 不将这个名称注册为工程中的公开类型，也不带入模块方法实现。
@@ -10920,6 +11052,20 @@ bool BuildRestoreModel(
 				auto member = convertDependencyVariableWithId(variable, epl_system_id::kTypeClassMember,
 					dependencyIds.AllocChild(allocator, epl_system_id::kTypeClassMember));
 				model.classes[index].vars.push_back(std::move(member));
+			}
+		}
+		// 仅在模块声明确实无法解析时列出它登记、而宿主未引用的库。
+		if (unresolvedModuleType) {
+			for (const auto& required : dependencyBundle.dependencies) {
+				if (required.kind != DependencyKind::ELib || required.fileName.empty()) continue;
+				const auto key = NormalizeDependencyMatchText(required.fileName);
+				if (std::any_of(model.dependencies.begin(), model.dependencies.end(), [&](const auto& present) {
+					return present.isSupportLibrary && (NormalizeDependencyMatchText(present.fileName) == key ||
+						(!required.guid.empty() && present.guid == required.guid));
+				})) continue;
+				const auto& module = dependency.path.empty() ? dependency.name : dependency.path;
+				missingModuleLibraries += "\n" + LocalTextToUtf8("模块 " + module + " 需要支持库 " +
+					required.fileName + "，可执行 update <目录> --add-elib \"" + required.fileName + "\"");
 			}
 		}
 		return true;
@@ -12026,10 +12172,14 @@ bool BuildRestoreModel(
 				}
 				*outError += LocalTextToUtf8(unresolvedTypeNames[index]);
 			}
+			*outError += missingModuleLibraries;
 		}
 		return false;
 	}
 
+	// 模块自己的私有声明属于其源码，不在此列。
+	if (bundle == nullptr || bundle->sourceFileKind != SourceFileKind::EC)
+		RemoveUnusedModuleDeclarations(model, optionalModuleIds);
 	outModel = std::move(model);
 	return true;
 }
@@ -13907,7 +14057,7 @@ bool RestoreBundleToBytesInternal(
 	if (!bundle.nativeSourceBytes.empty()) {
 		std::string ignoredError;
 		Generator generator;
-		if (generator.GenerateBundleFromBytes(bundle.nativeSourceBytes, bundle.sourcePath, originalBundle, &ignoredError)) {
+		if (generator.GenerateBundleFromBytes(bundle.nativeSourceBytes, bundle.sourcePath, originalBundle, &ignoredError, &bundle)) {
 			originalBundlePtr = &originalBundle;
 		}
 	}

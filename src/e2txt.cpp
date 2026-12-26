@@ -4662,11 +4662,29 @@ std::string ResolveProgramPageLogicalName(
 	return prefix + "_" + std::to_string((std::max)(ordinal, size_t{ 1 }));
 }
 
-// 被其他类继承的匿名/隐藏类仍提供可调用成员，必须进入语义接口。
-bool IsRequiredBaseClass(const ModuleSections& sections, std::int32_t id)
+// 工程自己的派生类需要基类接口。仅模块内部继承不能把隐藏页变成工程源码。
+bool IsRequiredBaseClass(const ModuleSections& sections,
+	const std::vector<EComDependencyRecord>& dependencyRecords, std::int32_t id)
 {
 	return std::any_of(sections.program.codePages.begin(), sections.program.codePages.end(),
-		[id](const CodePageInfo& page) { return page.baseClass == id; });
+		[&](const CodePageInfo& page) {
+			// 旧版写入的模块编号范围可能不完整，模块的类仍带有隐藏标记。
+			return page.baseClass == id && !IsDependencyDefinedId(dependencyRecords, page.header.dwId) &&
+				!IsClassHidden(sections, page.header.dwId);
+		});
+}
+
+// 模块的导入函数只在独立编译、作为必要的基类接口，或目录中原本就有时导出。
+bool ShouldKeepFunction(
+	const ModuleSections& sections,
+	const std::vector<EComDependencyRecord>& dependencyRecords,
+	const CodePageInfo& page,
+	const FunctionInfo& function,
+	const GenerateOptions& options)
+{
+	return options.includeImportedFunctions || !IsImportedFunction(function) ||
+		options.requiredIds.contains(function.header.dwId) ||
+		IsRequiredBaseClass(sections, dependencyRecords, page.header.dwId);
 }
 
 bool ShouldKeepPage(
@@ -4682,7 +4700,8 @@ bool ShouldKeepPage(
 	// 易模块已经把其上游模块的实现复制进原生程序段。独立编译时
 	// 必须保留这些隐藏页和导入函数，才能在不重新加载上游 .ec 的
 	// 前提下重建该模块的完整实现闭包。
-	if (options.includeImportedFunctions || IsRequiredBaseClass(sections, page.header.dwId)) {
+	if (options.includeImportedFunctions || options.requiredIds.contains(page.header.dwId) ||
+		IsRequiredBaseClass(sections, dependencyRecords, page.header.dwId)) {
 		return true;
 	}
 	if (IsClassHidden(sections, page.header.dwId) || IsDependencyDefinedId(dependencyRecords, page.header.dwId)) {
@@ -6134,7 +6153,7 @@ void BuildProgramPages(
 		AppendLine(page, "");
 
 		for (const auto* functionInfo : functions) {
-			if (functionInfo == nullptr || (!options.includeImportedFunctions && !IsRequiredBaseClass(sections, pageInfo.header.dwId) && IsImportedFunction(*functionInfo))) {
+			if (functionInfo == nullptr || !ShouldKeepFunction(sections, dependencyRecords, pageInfo, *functionInfo, options)) {
 				continue;
 			}
 			const auto appendFailure = [&](const std::string& error) {
@@ -8028,7 +8047,7 @@ bool BuildBundleFromSections(
 				snapshot.classVarTypes.push_back(pageVar.dataType);
 			}
 			for (const auto* functionInfo : functions) {
-				if (functionInfo == nullptr || (!options.includeImportedFunctions && !IsRequiredBaseClass(sections, pageInfo.header.dwId) && IsImportedFunction(*functionInfo))) {
+				if (functionInfo == nullptr || !ShouldKeepFunction(sections, dependencyRecords, pageInfo, *functionInfo, options)) {
 					continue;
 				}
 				BundleNativeMethodSnapshot methodSnapshot;
@@ -8843,7 +8862,8 @@ std::unordered_map<std::int32_t, std::string> ReadNativeDisplayNames(
 	return resolver.NativeNames();
 }
 
-bool ReadDependencyPublicHeader(const std::string& sourcePath, const Dependency& dependency, std::string& outText, bool resourcesOnly)
+bool ReadDependencyPublicHeader(const std::string& sourcePath, const Dependency& dependency,
+	std::string& outText, std::unordered_map<std::string, std::string>& structAliases, bool resourcesOnly)
 {
 	outText.clear();
 	auto candidates = BuildModuleFileLookupCandidates(Utf8PathToPath(sourcePath), PathToUtf8(std::filesystem::path(dependency.path)));
@@ -8863,6 +8883,14 @@ bool ReadDependencyPublicHeader(const std::string& sourcePath, const Dependency&
 	(void)ParseEComDependencies(sections.ecomSectionBytes, dependencies);
 	SymbolResolver resolver(sections.program, sections.resources, modulePath, &sections.losable.removedDefinedItems);
 	if (!resourcesOnly) outText = BuildPublicHeaderText(sections, modulePath, dependencies, {}, {}, resolver);
+	// 宿主中的结构沿用原名，模块头文件与同名程序集消歧后使用别名。
+	// 只从真实的公开声明建立映射，不从用户名称中的后缀猜测。
+	for (const auto& item : sections.program.dataTypes) {
+		if (!IsStructPublic(item) || IsStructHidden(item) || IsDependencyDefinedId(dependencies, item.header.dwId)) continue;
+		const auto original = TrimAsciiCopy(item.name);
+		const auto display = TrimAsciiCopy(resolver.ResolveUserName(item.header.dwId));
+		if (!original.empty() && !display.empty() && original != display) structAliases.try_emplace(original, display);
+	}
 	// 公开资源也可作为常量引用，仅补充给检查器的内存接口，不改导出的模块头。
 	for (const auto& item : sections.resources.constants) {
 		if ((item.attr & 0x2) == 0 || IsConstantHidden(item) || IsDependencyDefinedId(dependencies, item.marker)) continue;
@@ -9150,7 +9178,8 @@ bool Generator::GenerateBundleFromBytes(
 	const std::vector<std::uint8_t>& inputBytes,
 	const std::string& sourcePath,
 	ProjectBundle& outBundle,
-	std::string* outError) const
+	std::string* outError,
+	const ProjectBundle* workspace) const
 {
 	if (outError != nullptr) {
 		outError->clear();
@@ -9160,7 +9189,15 @@ bool Generator::GenerateBundleFromBytes(
 	if (!ParseModuleSectionsFromBytes(inputBytes, sections, outError)) {
 		return false;
 	}
-	if (!BuildBundleFromSections(sections, sourcePath, {}, outBundle, false)) {
+	GenerateOptions options;
+	// 模块目录包含全部内嵌页，其内部编号一直由回包重新分配，不在此列。
+	if (workspace != nullptr && workspace->sourceFileKind != SourceFileKind::EC) {
+		for (const auto& page : workspace->nativeSourceSnapshots) {
+			options.requiredIds.insert(page.classId);
+			for (const auto& method : page.methods) options.requiredIds.insert(method.id);
+		}
+	}
+	if (!BuildBundleFromSections(sections, sourcePath, options, outBundle, false)) {
 		if (outError != nullptr && outError->empty()) {
 			*outError = "build_bundle_failed";
 		}

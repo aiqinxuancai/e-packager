@@ -989,6 +989,14 @@ std::string DecodeEventReturnType(const EVENT_INFO2& eventInfo, const LIB_INFO* 
 	return "无返回值";
 }
 
+// 有些库登记的命令数超过实际表长。先校验参数表，再访问命令名等指针。
+bool IsValidCommandEntry(const CMD_INFO& command)
+{
+	return command.m_nArgCount >= 0 && command.m_nArgCount <= kMaxSupportLibraryArrayCount &&
+		(command.m_nArgCount == 0 || (command.m_pBeginArgInfo != nullptr &&
+			IsReadableMemoryRange(command.m_pBeginArgInfo, sizeof(ARG_INFO) * static_cast<size_t>(command.m_nArgCount))));
+}
+
 void AppendCommandDetails(
 	std::vector<std::string>& lines,
 	const CMD_INFO& cmd,
@@ -1015,18 +1023,6 @@ void AppendCommandDetails(
 
 	if (!cmdExplain.empty()) {
 		lines.push_back(indent + "  说明：" + cmdExplain);
-	}
-
-	if (cmd.m_nArgCount <= 0) {
-		return;
-	}
-	if (cmd.m_nArgCount > kMaxSupportLibraryArrayCount ||
-		cmd.m_pBeginArgInfo == nullptr ||
-		!IsReadableMemoryRange(
-			cmd.m_pBeginArgInfo,
-			sizeof(ARG_INFO) * static_cast<size_t>(cmd.m_nArgCount))) {
-		lines.push_back(indent + "  参数：<无法读取>");
-		return;
 	}
 
 	for (int argIndex = 0; argIndex < cmd.m_nArgCount; ++argIndex) {
@@ -1313,7 +1309,8 @@ void AppendDataTypeDetails(
 			sizeof(CMD_INFO) * static_cast<size_t>(libInfo->m_nCmdCount))) {
 		for (int cmdIndex = 0; cmdIndex < dataType.m_nCmdCount; ++cmdIndex) {
 			const int globalCmdIndex = dataType.m_pnCmdsIndex[cmdIndex];
-			if (globalCmdIndex < 0 || globalCmdIndex >= libInfo->m_nCmdCount) {
+			if (globalCmdIndex < 0 || globalCmdIndex >= libInfo->m_nCmdCount ||
+				!IsValidCommandEntry(libInfo->m_pBeginCmdInfo[globalCmdIndex])) {
 				continue;
 			}
 			AppendCommandDetails(lines, libInfo->m_pBeginCmdInfo[globalCmdIndex], libInfo, "  ", ".成员命令");
@@ -1490,16 +1487,15 @@ bool TryLoadSupportLibraryDump(
 		IsReadableMemoryRange(
 			libInfo->m_pBeginCmdInfo,
 			sizeof(CMD_INFO) * static_cast<size_t>(libInfo->m_nCmdCount))) {
-		outDump.commandCount = libInfo->m_nCmdCount;
-		if (includeDumpText) {
-			lines.push_back("");
-			lines.push_back("[命令]");
-			for (int i = 0; i < libInfo->m_nCmdCount; ++i) {
-				if (i != 0) {
-					lines.push_back("");
-				}
-				AppendCommandDetails(lines, libInfo->m_pBeginCmdInfo[i], libInfo, "", ".命令");
+		for (int i = 0; i < libInfo->m_nCmdCount; ++i) {
+			const auto& command = libInfo->m_pBeginCmdInfo[i];
+			if (!IsValidCommandEntry(command)) continue;
+			if (includeDumpText) {
+				lines.push_back("");
+				if (outDump.commandCount == 0) lines.push_back("[命令]");
+				AppendCommandDetails(lines, command, libInfo, "", ".命令");
 			}
+			++outDump.commandCount;
 		}
 
 		if (outMetadata != nullptr) {
@@ -1515,16 +1511,18 @@ bool TryLoadSupportLibraryDump(
 				const CMD_INFO& source = libInfo->m_pBeginCmdInfo[i];
 				CommandMetadata command;
 				command.index = static_cast<size_t>(i);
+				// 元数据按原始命令编号寻址，损坏条目保留空槽。
+				if (!IsValidCommandEntry(source)) {
+					outMetadata->commands.push_back(std::move(command));
+					continue;
+				}
 				command.name = ReadAnsiText(source.m_szName);
 				command.englishName = ReadAnsiText(source.m_szEgName);
 				command.executeSymbol = namesReadable ? ReadAnsiText(executeNames[i]) : std::string();
 				command.category = source.m_shtCategory;
 				command.state = source.m_wState;
 				command.returnType = source.m_dtRetValType;
-				if (source.m_nArgCount > 0 && source.m_nArgCount <= kMaxSupportLibraryArrayCount &&
-					source.m_pBeginArgInfo != nullptr && IsReadableMemoryRange(
-						source.m_pBeginArgInfo,
-						sizeof(ARG_INFO) * static_cast<size_t>(source.m_nArgCount))) {
+				if (source.m_nArgCount > 0) {
 					command.arguments.reserve(static_cast<size_t>(source.m_nArgCount));
 					for (int argumentIndex = 0; argumentIndex < source.m_nArgCount; ++argumentIndex) {
 						const ARG_INFO& argumentSource = source.m_pBeginArgInfo[argumentIndex];
@@ -1574,7 +1572,8 @@ bool TryLoadSupportLibraryDump(
 						sizeof(INT) * static_cast<size_t>(source.m_nCmdCount))) {
 					for (int commandIndex = 0; commandIndex < source.m_nCmdCount; ++commandIndex) {
 						const INT value = source.m_pnCmdsIndex[commandIndex];
-						if (value >= 0 && value < libInfo->m_nCmdCount) {
+						if (value >= 0 && static_cast<size_t>(value) < outMetadata->commands.size() &&
+							IsValidCommandEntry(libInfo->m_pBeginCmdInfo[value])) {
 							dataType.commandIndexes.push_back(static_cast<size_t>(value));
 						}
 					}
@@ -1773,17 +1772,22 @@ bool LoadSupportLibraryMetadata(
 
 bool ReadPublicInfoText(const std::filesystem::path& path, PublicInfoText& output, std::string& error)
 {
+	LoadedSupportLibraryDump dump;
 #ifdef _WIN64
-	if (com_wrapper_library::IsWrapperLibraryFile(path)) {
+	const bool isCom = com_wrapper_library::IsWrapperLibraryFile(path);
+	const bool loaded = !isCom && TryLoadSupportLibraryDump(path, dump, error);
+	if (isCom || (!loaded && error == "LoadLibraryEx failed (Win32 error=" + std::to_string(ERROR_BAD_EXE_FORMAT) + ")")) {
 		nlohmann::json response;
 		if (!e2txt::InvokeFormControlWorker(
 			{{"operation", "library_dump"}, {"path", PathToUtf8(path)}}, response, &error)) return false;
 		output = response.at("output").get<PublicInfoText>();
+		error.clear();
 		return true;
 	}
-#endif
-	LoadedSupportLibraryDump dump;
+	if (!loaded) return false;
+#else
 	if (!TryLoadSupportLibraryDump(path, dump, error)) return false;
+#endif
 	output.text = BuildDumpTextUtf8(dump);
 	output.summary = "name=" + (dump.name.empty() ? PathToUtf8(path.filename()) : LocalToUtf8Text(dump.name)) +
 		", commands=" + std::to_string(dump.commandCount) +

@@ -63,7 +63,7 @@ struct Parameter {
 	TypeInfo type;
 	bool optional = false;
 	bool byReference = false;
-	bool variableOnly = false;
+	bool acceptsScalarOrArray = false;
 };
 
 struct Callable {
@@ -72,7 +72,9 @@ struct Callable {
 	TypeInfo returnType;
 	std::vector<Parameter> parameters;
 	bool variadic = false;
-	bool metadataKnown = true;
+	bool disabledInRelease = false;
+	// 类中的方法，其它程序集不能直接用名称调用。
+	bool classMember = false;
 };
 
 struct TypeSymbol {
@@ -117,6 +119,10 @@ struct SemanticModel {
 	std::unordered_set<std::string> resources;
 	std::vector<ProgramSource> programs;
 	bool externalMetadataComplete = true;
+	// 取地址只依赖工程和模块的子程序，支持库文本缺失不影响这一判断。
+	bool moduleMetadataComplete = true;
+	// 缺少支持库文本时，工程中的同名变量或类方法不能说明调用的就是它。
+	bool libraryMetadataComplete = true;
 	bool anyExternalMetadata = false;
 	bool ecBridge = false;
 };
@@ -326,7 +332,12 @@ bool Compatible(const TypeInfo& target, const TypeInfo& source, const SemanticMo
 		const bool sourceEnum = sourceType != model->types.end() && sourceType->second.enumeration;
 		if ((targetEnum && IsNumeric(source)) || (sourceEnum && IsNumeric(target))) return true;
 	}
-	if (model != nullptr && !target.array && !source.array) {
+	// 同维类数组也允许由派生类传给基类参数。
+	if (model != nullptr) {
+		const auto targetType = model->types.find(target.name);
+		const auto sourceType = model->types.find(source.name);
+		if (targetType != model->types.end() && sourceType != model->types.end() &&
+			targetType->second.type.name == sourceType->second.type.name) return true;
 		std::unordered_set<std::string> visited;
 		for (std::string name = source.name; !name.empty() && visited.insert(name).second;) {
 			if (name == target.name) return true;
@@ -667,13 +678,14 @@ void CollectProgramSource(const BundleSourceFile& file, SemanticModel& model,
 		if (!program.baseType.empty())
 			for (const auto& [name, symbol] : program.classSymbols) classType.members.emplace(name, symbol);
 		for (const MethodSymbol& method : program.methods) {
-			if (!method.callable.name.empty()) classType.methods[method.callable.name].push_back(method.callable);
+			if (method.callable.name.empty()) continue;
+			auto& member = classType.methods[method.callable.name].emplace_back(method.callable);
+			member.ownerType = program.assemblyName;
 		}
 	}
 	for (MethodSymbol& method : program.methods) {
 		if (method.callable.name.empty()) continue;
-		method.callable.metadataKnown = true;
-		model.functions[method.callable.name].push_back(method.callable);
+		model.functions[method.callable.name].emplace_back(method.callable).classMember = !program.baseType.empty();
 	}
 	model.programs.push_back(std::move(program));
 }
@@ -869,7 +881,9 @@ void ParseElibText(const std::string& text, SemanticModel& model)
 			callable.name = name;
 			callable.ownerType = explicitMemberCommand ? currentType : std::string();
 			callable.returnType = ParseType(GetValueField(declaration, "返回值"));
-			callable.variadic = Contains(GetValueField(declaration, "属性"), "允许追加参数");
+			const auto flags = GetValueField(declaration, "属性");
+			callable.variadic = HasElibAttribute(flags, "允许追加参数");
+			callable.disabledInRelease = HasElibAttribute(flags, "发布版禁用");
 			if (sharedMemberCommand) {
 				model.memberFunctions[name].push_back(std::move(callable));
 				current = &model.memberFunctions[name].back();
@@ -893,7 +907,8 @@ void ParseElibText(const std::string& text, SemanticModel& model)
 			parameter.type = ParseDeclaredType(Field(declaration, 1), ElibParameterRequiresArray(attributes));
 			parameter.optional = Contains(attributes, "默认空") || Contains(attributes, "可空") || !GetValueField(declaration, "默认值").empty();
 			parameter.byReference = ElibParameterRequiresVariable(attributes);
-			parameter.variableOnly = ElibParameterRequiresVariable(attributes);
+			parameter.acceptsScalarOrArray = HasElibAttribute(attributes, "接收任意类型") ||
+				HasElibAttribute(attributes, "接收变量或数组");
 			current->parameters.push_back(std::move(parameter));
 			continue;
 		}
@@ -1004,13 +1019,16 @@ void AddBuiltinCallables(SemanticModel& model)
 
 void CollectDependencies(const ProjectBundle& bundle, SemanticModel& model)
 {
+	std::unordered_map<std::string, std::string> structAliases;
 	for (const Dependency& dependency : bundle.dependencies) {
 		if (dependency.localWorkspace.empty()) {
 			model.externalMetadataComplete = false;
 			if (dependency.kind == DependencyKind::ECom) {
 				std::string header;
-				if (ReadDependencyPublicHeader(bundle.sourcePath, dependency, header)) ParseEcomHeader(header, model);
+				if (ReadDependencyPublicHeader(bundle.sourcePath, dependency, header, structAliases)) ParseEcomHeader(header, model);
+				else model.moduleMetadataComplete = false;
 			}
+			else model.libraryMetadataComplete = false;
 			continue;
 		}
 		const std::filesystem::path workspace = Utf8PathToPath(dependency.localWorkspace);
@@ -1019,6 +1037,7 @@ void CollectDependencies(const ProjectBundle& bundle, SemanticModel& model)
 			std::string text;
 			if (!std::filesystem::is_regular_file(workspace, ec) || !ReadUtf8FileAsLocal(workspace, text)) {
 				model.externalMetadataComplete = false;
+				model.libraryMetadataComplete = false;
 				continue;
 			}
 			// 支持库名称空间独立于用户类；同名类型通过“库名::类型”显式引用。
@@ -1049,14 +1068,21 @@ void CollectDependencies(const ProjectBundle& bundle, SemanticModel& model)
 			std::string text;
 			if (!std::filesystem::is_regular_file(header, ec) || !ReadUtf8FileAsLocal(header, text)) {
 				model.externalMetadataComplete = false;
-				if (!ReadDependencyPublicHeader(bundle.sourcePath, dependency, text)) continue;
+				if (!ReadDependencyPublicHeader(bundle.sourcePath, dependency, text, structAliases)) {
+					model.moduleMetadataComplete = false;
+					continue;
+				}
 			}
 			else {
 				std::string resources;
-				if (ReadDependencyPublicHeader(bundle.sourcePath, dependency, resources, true)) text += resources;
+				if (ReadDependencyPublicHeader(bundle.sourcePath, dependency, resources, structAliases, true)) text += resources;
 			}
 			ParseEcomHeader(text, model);
 		}
+	}
+	for (const auto& [original, display] : structAliases) {
+		if (const auto it = model.types.find(display); it != model.types.end())
+			model.types.try_emplace(original, it->second);
 	}
 }
 
@@ -1216,13 +1242,24 @@ bool MatchCallable(
 		const EvaluatedExpression value = EvaluateExpression(argument, context, report);
 		if (value.state == ResolveState::Invalid) return false;
 		if (value.state == ResolveState::Unknown) outUnknown = true;
-		if (value.state == ResolveState::Valid && !Compatible(parameter.type, value.type, &context.model)) {
+		if (value.state != ResolveState::Valid) continue;
+		// 数值常量列表在没有上下文时显示为字节集，传数组参数时应按元素类型检查。
+		auto actualType = value.type;
+		if ((parameter.type.array || parameter.acceptsScalarOrArray) &&
+			argument.kind == SourceExpressionKind::ByteSetLiteral && Category(actualType) == TypeCategory::ByteSet &&
+			(parameter.type.array || parameter.type.name != "字节集")) {
+			const bool numeric = IsNumeric(TypeInfo{ .name = parameter.type.name });
+			actualType = TypeInfo{ .name = numeric ? parameter.type.name : "字节型", .array = true, .arrayRank = 1 };
+		}
+		auto expectedType = parameter.type;
+		if (parameter.acceptsScalarOrArray) expectedType.array = actualType.array;
+		if (expectedType.array && !actualType.array) return false;
+		if (!Compatible(expectedType, actualType, &context.model)) {
 			// 易语言命令参数允许把可转换的标量自动转为文本；严格类型错误仍由赋值和逻辑/数组参数检查拦截。
-			const bool implicitTextConversion = Category(parameter.type) == TypeCategory::Text && !value.type.array && Category(value.type) != TypeCategory::Void;
+			const bool implicitTextConversion = Category(expectedType) == TypeCategory::Text && !actualType.array && Category(actualType) != TypeCategory::Void;
 			if (!implicitTextConversion) return false;
 		}
-		if (parameter.type.array && value.state == ResolveState::Valid && !value.type.array) return false;
-		if ((parameter.byReference || parameter.variableOnly) && value.state == ResolveState::Valid && !value.lvalue) return false;
+		if (parameter.byReference && !value.lvalue) return false;
 	}
 	for (std::size_t index = callable.parameters.size(); index < actualCount; ++index) {
 		const EvaluatedExpression value = EvaluateExpression(*call.children[index + 1], context, report);
@@ -1269,7 +1306,10 @@ EvaluatedExpression EvaluateCall(
 	else {
 		return { ResolveState::Invalid, {}, false, {} };
 	}
-	const auto candidates = FindCallableCandidates(name, context, ownerType, staticAssembly);
+	auto candidates = FindCallableCandidates(name, context, ownerType, staticAssembly);
+	if (!context.model.libraryMetadataComplete && ownerType.empty() &&
+		std::all_of(candidates.begin(), candidates.end(), [](const auto* item) { return item->classMember; }))
+		candidates.clear();
 	if (candidates.empty()) {
 		// 复用编码器已恢复的原生方法身份。参数仍按当前源码独立验证。
 		if (const auto* ref = FindNativeReference(context, name, "function")) {
@@ -1286,7 +1326,7 @@ EvaluatedExpression EvaluateCall(
 			}
 			return { validArguments ? ResolveState::Unknown : ResolveState::Invalid, {}, false, name };
 		}
-		if (ownerType.empty() && FindSymbol(name, context) != nullptr) {
+		if (ownerType.empty() && context.model.libraryMetadataComplete && FindSymbol(name, context) != nullptr) {
 			AddSemanticError(report, context.path, context.line, "call_target_not_callable", "a variable cannot be called as a subprogram");
 			return { ResolveState::Invalid, {}, false, name };
 		}
@@ -1304,6 +1344,18 @@ EvaluatedExpression EvaluateCall(
 		}
 		return { ResolveState::Unknown, {}, false, name };
 	}
+	// 发布版禁用的命令不会求值。编译器仍检查参数中的名称，但不检查
+	// 已省略的运算和嵌套调用的类型、参数个数。存在普通同名重载时照常匹配。
+	if (std::all_of(candidates.begin(), candidates.end(), [](const auto* item) { return item->disabledInRelease; })) {
+		SourcePreflightReport arguments;
+		for (size_t index = 1; index < node.children.size(); ++index)
+			(void)EvaluateExpression(*node.children[index], context, arguments);
+		for (auto& error : arguments.errors) {
+			if (error.code.ends_with("_not_found") || error.code == "call_target_not_callable")
+				report.errors.push_back(std::move(error));
+		}
+		return { ResolveState::Unknown, {}, false, name };
+	}
 	bool anyUnknown = false;
 	const Callable* matched = nullptr;
 	std::size_t matchedDistance = (std::numeric_limits<std::size_t>::max)();
@@ -1316,7 +1368,10 @@ EvaluatedExpression EvaluateCall(
 				: candidate->parameters.size() >= actualCount
 				? candidate->parameters.size() - actualCount
 				: actualCount - candidate->parameters.size();
-			if (matched == nullptr || distance < matchedDistance) {
+			// 先用接收者自己能够匹配的签名，找不到时才用共享成员表。
+			const bool sameScope = matched && matched->ownerType.empty() == candidate->ownerType.empty();
+			if (!matched || (!candidate->ownerType.empty() && matched->ownerType.empty()) ||
+				(sameScope && distance < matchedDistance)) {
 				matched = candidate;
 				matchedDistance = distance;
 				anyUnknown = unknown;
@@ -1454,7 +1509,12 @@ EvaluatedExpression EvaluateExpression(
 		}
 		const std::string& name = node.children.front()->text;
 		if (FindCallableCandidates(name, context, {}).empty()) {
-			if (context.model.externalMetadataComplete) {
+			if (const auto* ref = FindNativeReference(context, name, "function"); ref && ref->library == -2) {
+				const auto display = NativeDisplayName(context, *ref);
+				if (!display.empty() && !FindCallableCandidates(display, context, {}).empty())
+					return { ResolveState::Valid, TypeInfo { .name = "子程序指针" }, false, display };
+			}
+			if (context.model.moduleMetadataComplete) {
 				AddSemanticError(report, context.path, context.line, "address_of_target_not_found", "address-of target subprogram is not declared");
 				return { ResolveState::Invalid, {}, false, name };
 			}
@@ -1580,7 +1640,7 @@ EvaluatedExpression EvaluateExpression(
 		if (left.state == ResolveState::Unknown || right.state == ResolveState::Unknown) return { ResolveState::Unknown, {}, false, {} };
 		if (IsGeneric(left.type) || IsGeneric(right.type)) return { ResolveState::Unknown, {}, false, {} };
 		const std::string& op = node.text;
-		if (op == "且" || op == "或" || op == "&" || op == "|") {
+		if (op == "且" || op == "或" || op == "&" || op == "|" || op == "&&" || op == "||") {
 			if (!IsLogical(left.type) || !IsLogical(right.type)) {
 				AddSemanticError(report, context.path, context.line, "logical_operator_type_mismatch", "且/或 operands must be logical values");
 				return { ResolveState::Invalid, {}, false, {} };
@@ -2013,7 +2073,7 @@ void ValidateProjectBundleSemantics(const ProjectBundle& bundle, SourcePreflight
 		[](const auto& item) { return item.code == "index_target_not_array"; })) {
 		ProjectBundle original;
 		Generator generator;
-		if (generator.GenerateBundleFromBytes(bundle.nativeSourceBytes, bundle.sourcePath, original, nullptr)) {
+		if (generator.GenerateBundleFromBytes(bundle.nativeSourceBytes, bundle.sourcePath, original, nullptr, &bundle)) {
 			const auto executableText = [](const std::string& text) {
 				std::string result;
 				for (const auto& line : SplitLines(text)) {

@@ -827,16 +827,17 @@ void ValidateStructPage(
 }
 
 void ValidateDllPage(
-	const std::string& text,
+	const ProjectBundle& bundle,
 	const std::string& path,
 	SourcePreflightReport& report)
 {
-	const std::vector<std::string> lines = SplitLines(text);
+	const std::vector<std::string> lines = SplitLines(bundle.dllDeclareText);
 	++report.checkedFiles;
 	report.checkedLines += lines.size();
 	ValidateVersionLine(lines, path, true, report);
 	std::unordered_set<std::string> dllNames;
 	bool hasCurrentDll = false;
+	std::size_t dllIndex = 0;
 	for (size_t index = 0; index < lines.size(); ++index) {
 		const std::string line = TrimAsciiCopy(lines[index]);
 		if (line.empty() || StartsWith(line, "'") || line == ".版本 2") {
@@ -848,11 +849,14 @@ void ValidateDllPage(
 				hasCurrentDll = false;
 				continue;
 			}
-			// 未命名 DLL 声明仍有稳定记录和入口名，IDE 可打开；严格验证继续报错。
-			if (FieldOrEmpty(declaration, 0).empty()) {
+			// IDE 保留已有的无名 DLL 占位记录。新写的声明仍需名称。
+			const bool nativePlaceholder = dllIndex < bundle.nativeDllSnapshots.size() &&
+				bundle.nativeDllSnapshots[dllIndex].name.empty() && !FieldOrEmpty(declaration, 3).empty();
+			++dllIndex;
+			if (FieldOrEmpty(declaration, 0).empty() && !nativePlaceholder) {
 				AddError(report, path, index + 1, "declaration_name_missing", "DLL command name is required for compilation");
 				report.errors.back().blocksEditableRebuild = false;
-			} else {
+			} else if (!FieldOrEmpty(declaration, 0).empty()) {
 				ValidateNameField(declaration, path, index + 1, report);
 			}
 			ValidateTypeField(declaration, 1, false, path, index + 1, report);
@@ -1114,7 +1118,7 @@ SourcePreflightReport ValidateProjectBundleSource(const ProjectBundle& bundle, c
 	std::unordered_map<std::string, VariableSymbol> globalSymbols;
 	ValidateGlobalPage(bundle.globalText, "src/.全局变量.txt", globalSymbols, report);
 	ValidateStructPage(bundle.dataTypeText, "src/.数据类型.txt", report);
-	ValidateDllPage(bundle.dllDeclareText, "src/.DLL声明.txt", report);
+	ValidateDllPage(bundle, "src/.DLL声明.txt", report);
 	ValidateConstantPage(bundle.constantText, "src/.常量.txt", report);
 	for (const BundleSourceFile& file : bundle.sourceFiles) {
 		ValidateProgramPage(file, bundle.sourceFileKind == SourceFileKind::EC, report);
