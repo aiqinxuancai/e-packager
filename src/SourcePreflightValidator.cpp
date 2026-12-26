@@ -933,7 +933,8 @@ void ValidateProgramPage(
 	SourcePreflightReport& report)
 {
 	const std::string path = file.relativePath.empty() ? file.logicalName : file.relativePath;
-	const std::vector<std::string> lines = SplitLines(file.content);
+	auto lines = SplitLines(file.content);
+	source_text::NormalizeFlowForValidation(lines);
 	++report.checkedFiles;
 	report.checkedLines += lines.size();
 	ValidateVersionLine(lines, path, false, report);

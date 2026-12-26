@@ -23,11 +23,14 @@ int Run(const std::filesystem::path& input, const Level level, const bool jsonOu
 	const char* levelName = level == Level::Editable ? "editable" : level == Level::Compile ? "compile" : "semantic";
 	json output = {{"command", "validate"}, {"level", levelName}, {"diagnostics", json::array()},
 		{"ideOpenVerified", false}};
-	const auto finish = [&](const int status, const std::string& message) {
+	const auto finish = [&](const int status, const std::string& rawMessage) {
+		const auto message = NormalizeDiagnosticUtf8(rawMessage);
 		output["ok"] = status == 0;
 		output["status"] = status == 0 ? "passed" : status == 1 ? "failed" : "unavailable";
 		output["message"] = message;
-		output["runtimeWarnings"] = e2txt::ConsumeRuntimeWarnings();
+		output["runtimeWarnings"] = json::array();
+		for (const auto& warning : e2txt::ConsumeRuntimeWarnings())
+			output["runtimeWarnings"].push_back(NormalizeDiagnosticUtf8(warning));
 		std::size_t errors = 0, warnings = 0;
 		for (const auto& item : output["diagnostics"]) {
 			if (item.value("severity", "") == "error") ++errors;

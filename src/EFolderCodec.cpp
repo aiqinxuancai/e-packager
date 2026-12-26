@@ -1782,6 +1782,19 @@ bool BundleDirectoryCodec::ReadBundle(const std::string& inputDir, ProjectBundle
 					dependency.resolvedPath = PathToUtf8(resolvedPath);
 				}
 			}
+			// 旧目录可能按错误的搜索顺序缓存了同名模块。只在原引用找不到时回退到缓存。
+			if (dependency.kind == DependencyKind::ECom) {
+				for (const auto& path : BuildModuleFileLookupCandidates(
+						Utf8PathToPath(bundle.sourcePath), LocalToUtf8Text(dependency.path))) {
+					std::error_code ec;
+					if (!std::filesystem::is_regular_file(path, ec)) continue;
+					if (!dependency.resolvedPath.empty() &&
+						!std::filesystem::equivalent(path, Utf8PathToPath(dependency.resolvedPath), ec))
+						dependency.localWorkspace.clear();
+					dependency.resolvedPath = PathToUtf8(path);
+					break;
+				}
+			}
 			if (!dependency.localWorkspace.empty()) {
 				std::filesystem::path localWorkspace = Utf8PathToPath(dependency.localWorkspace);
 				if (localWorkspace.is_relative()) {
@@ -2012,8 +2025,8 @@ bool BundleDirectoryCodec::ReadBundle(const std::string& inputDir, ProjectBundle
 			// 更新依赖/资源时继续输出用户当前的显示视图，不能回退到内部别名。
 			file.identityDisplay = file.content;
 			std::string restored, identityError;
-			if (!source_text::RestoreIdentityProgram(origin, display, file.content, restored, identityError)) {
-				if (outError) *outError = file.relativePath + ":" + identityError;
+			if (!source_text::RestoreIdentityProgram(origin, display, file.content, restored, identityError, !file.displayedContent.empty())) {
+				if (outError) *outError = LocalToUtf8Text(file.relativePath + ":" + identityError);
 				return false;
 			}
 			file.content = std::move(restored);
@@ -2052,7 +2065,7 @@ bool BundleDirectoryCodec::ReadBundle(const std::string& inputDir, ProjectBundle
 			std::string canonical, error;
 			if (!value.is_string() || !source_text::RestoreCallBindings(
 				Utf8ToLocalText(value.get<std::string>()), file.content, canonical, error)) {
-				if (outError) *outError = file.relativePath + ":" + error;
+				if (outError) *outError = LocalToUtf8Text(file.relativePath + ":" + error);
 				return false;
 			}
 			file.content = std::move(canonical);

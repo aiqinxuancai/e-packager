@@ -5,6 +5,7 @@
 #include <Windows.h>
 #include "SourceExpressionParser.h"
 #include "CallableBinding.h"
+#include "NativeBinding.h"
 #include "SourceTextCodec.h"
 
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <sstream>
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -105,6 +107,12 @@ struct RestoreDependencyInfo {
 	std::string path;
 	std::string resolvedPath;
 	std::string localWorkspace;
+	struct FileStamp {
+		std::int32_t size = 0;
+		std::int64_t time = 0;
+	};
+	std::optional<FileStamp> originalFileStamp;
+	bool keepOriginalModulePath = false;
 	bool reExport = false;
 	bool isSupportLibrary = false;
 	std::vector<DefinedIdRange> definedIds;
@@ -642,6 +650,9 @@ bool TryReadDependencyWorkspaceSourcePath(
 
 DependencyModulePathSelection SelectPersistedDependencyModulePath(const RestoreDependencyInfo& dependency)
 {
+	if (dependency.keepOriginalModulePath) {
+		return DependencyModulePathSelection{ dependency.path, false };
+	}
 	if (!dependency.resolvedPath.empty()) {
 		return DependencyModulePathSelection{ dependency.resolvedPath, true };
 	}
@@ -1206,7 +1217,7 @@ public:
 		m_observed.insert(id);
 	}
 
-bool IsObserved(const std::int32_t id) const { return m_observed.contains(id); }
+	bool IsObserved(const std::int32_t id) const { return m_observed.contains(id); }
 
 private:
 	std::unordered_set<std::int32_t> m_observed;
@@ -1275,6 +1286,7 @@ private:
 struct OriginalEComDependencyRecord {
 	std::string name;
 	std::string path;
+	RestoreDependencyInfo::FileStamp fileStamp;
 	bool reExport = false;
 	std::vector<RestoreDependencyInfo::DefinedIdRange> definedIds;
 };
@@ -1297,14 +1309,12 @@ bool ParseEComDependencySectionBytes(
 	outRecords.reserve(static_cast<size_t>(dependencyCount));
 	for (std::int32_t dependencyIndex = 0; dependencyIndex < dependencyCount; ++dependencyIndex) {
 		std::int32_t infoVersion = 0;
-		std::int32_t fileSize = 0;
-		std::int64_t fileTime = 0;
 		OriginalEComDependencyRecord record;
 		if (!reader.ReadI32(infoVersion) ||
 			infoVersion < 0 ||
 			infoVersion > 2 ||
-			!reader.ReadI32(fileSize) ||
-			!reader.ReadI64(fileTime)) {
+			!reader.ReadI32(record.fileStamp.size) ||
+			!reader.ReadI64(record.fileStamp.time)) {
 			return false;
 		}
 		if (infoVersion >= 2) {
@@ -1401,6 +1411,9 @@ void ApplyNativeDependencyDefinedIds(
 			dependency.nativeDlls = nativeRecords[matchedIndex].dlls;
 			dependency.nativeMethods = nativeRecords[matchedIndex].methods;
 			dependency.nativeConstants = nativeRecords[matchedIndex].constants;
+			const auto& record = nativeRecords[matchedIndex];
+			if (dependency.path == record.path)
+				dependency.originalFileStamp = RestoreDependencyInfo::FileStamp{record.fileSize, record.fileTime};
 		}
 		return;
 	}
@@ -1451,6 +1464,8 @@ void ApplyNativeDependencyDefinedIds(
 
 		used[matchedIndex] = true;
 		dependency.definedIds = records[matchedIndex].definedIds;
+		if (dependency.path == records[matchedIndex].path)
+			dependency.originalFileStamp = records[matchedIndex].fileStamp;
 	}
 }
 
@@ -1600,7 +1615,9 @@ public:
 
 	std::int32_t AllocTopLevel(IdAllocator& allocator, const std::int32_t typeMask, const std::int32_t preferredId)
 	{
-		if ((preferredId & epl_system_id::kMaskType) == typeMask &&
+		// 模块源文件的编号只在其自己的工程内有效。只有宿主已经导入的范围
+		// 才能复用；两个独立生成的新模块通常从同一个编号起算。
+		if (m_hasOriginalRanges && (preferredId & epl_system_id::kMaskType) == typeMask &&
 			IsInTopLevelRange(typeMask, preferredId) &&
 			MarkTopLevelUsed(typeMask, preferredId)) {
 			allocator.Observe(preferredId);
@@ -1623,7 +1640,7 @@ public:
 
 	std::int32_t AllocChild(IdAllocator& allocator, const std::int32_t typeMask, const std::int32_t preferredId)
 	{
-		if ((preferredId & epl_system_id::kMaskType) == typeMask) {
+		if (m_hasOriginalRanges && (preferredId & epl_system_id::kMaskType) == typeMask) {
 			allocator.Observe(preferredId);
 			return preferredId;
 		}
@@ -1641,7 +1658,7 @@ private:
 	{
 		const auto it = m_cursors.find(NormalizeTopLevelRangeType(typeMask));
 		if (it == m_cursors.end()) {
-			return !m_hasOriginalRanges;
+			return false;
 		}
 
 		const auto& cursor = it->second;
@@ -1745,11 +1762,15 @@ public:
 		RegisterBuiltinSupportCommands();
 	}
 
+	BindingCandidates supportCommands, supportConstants, types;
+	std::unordered_map<std::int32_t, BindingCandidates> supportMembers;
+
 	void RegisterUserType(const std::string& name, const std::int32_t typeId)
 	{
 		const std::string key = NormalizeTypeName(name);
 		if (!key.empty()) {
 			m_userTypes[key] = typeId;
+			types.Add(key, {-2, typeId});
 		}
 	}
 
@@ -2089,6 +2110,7 @@ private:
 			if (!commands[index].memberOnly) {
 				// 同名成员命令不能覆盖先加载支持库中的全局命令。
 				const SupportLibraryCommandInfo command{ libraryId, commandIndex, 0, commands[index].returnTypeName };
+				supportCommands.Add(normalizedName, {libraryId, commandIndex, command.returnType});
 				m_supportCommands.insert_or_assign(dependency.fileName + "::" + normalizedName, command);
 				if (!commands[index].hidden && m_hiddenSupportCommands.erase(normalizedName))
 					m_supportCommands.insert_or_assign(normalizedName, command);
@@ -2102,6 +2124,7 @@ private:
 			if (normalizedName.empty()) {
 				continue;
 			}
+			supportConstants.Add(normalizedName, {libraryId, static_cast<std::int32_t>(index)});
 			m_supportConstants.insert_or_assign(
 				normalizedName,
 				SupportLibraryConstantInfo{ libraryId, static_cast<std::int32_t>(index) });
@@ -2119,6 +2142,8 @@ private:
 			info.isTabControl = typeInfos[index].isTabControl;
 			for (size_t memberIndex = 0; memberIndex < typeInfos[index].members.size(); ++memberIndex) {
 				const auto& [name, typeName] = typeInfos[index].members[memberIndex];
+				supportMembers[info.typeId].Add(NormalizeTypeName(name),
+					{libraryId, static_cast<std::int32_t>(memberIndex + 1)});
 				info.membersByName.insert_or_assign(NormalizeTypeName(name),
 					SupportLibraryTypeInfo::Member{ static_cast<std::int32_t>(memberIndex + 1), 0, typeName });
 			}
@@ -2143,6 +2168,7 @@ private:
 						info.methodsByName.at(normalizedMethodName));
 				}
 			}
+			types.Add(normalizedTypeName, {-2, info.typeId});
 			m_supportTypes.insert_or_assign(dependency.fileName + "::" + normalizedTypeName, info);
 			m_supportTypes.insert_or_assign(normalizedTypeName, std::move(info));
 		}
@@ -2221,6 +2247,7 @@ private:
 					SupportLibraryTypeInfo::Member member;
 					member.id = static_cast<std::int32_t>(i + 1);
 					if (i < type.propertyTypes.size()) member.typeName = support_library_public_info::GetPropertyDataTypeName(type.propertyTypes[i]);
+					supportMembers[info.typeId].Add(NormalizeTypeName(type.propertyNames[i]), {libraryId, member.id, member.typeId});
 					info.membersByName.insert_or_assign(NormalizeTypeName(type.propertyNames[i]), member);
 				}
 			} else {
@@ -2228,6 +2255,7 @@ private:
 					SupportLibraryTypeInfo::Member member;
 					member.id = static_cast<std::int32_t>(i + 1);
 					member.typeId = resolveType(type.elements[i].dataType);
+					supportMembers[info.typeId].Add(NormalizeTypeName(type.elements[i].name), {libraryId, member.id, member.typeId});
 					info.membersByName.insert_or_assign(NormalizeTypeName(type.elements[i].name), member);
 				}
 			}
@@ -2242,6 +2270,7 @@ private:
 			}
 			const auto name = NormalizeTypeName(type.name);
 			if (!name.empty()) {
+				types.Add(name, {-2, info.typeId});
 				m_supportTypes.insert_or_assign(dependency.fileName + "::" + name, info);
 				m_supportTypes.insert_or_assign(name, info);
 			}
@@ -2251,6 +2280,7 @@ private:
 			if (name.empty()) continue;
 			const SupportLibraryCommandInfo symbol{ libraryId, static_cast<std::int32_t>(command.index), resolveType(command.returnType) };
 			if (command.category == -1) { RegisterQualifiedSupportMemberCommand(dependency.fileName, name, symbol); continue; }
+			supportCommands.Add(name, {libraryId, symbol.commandId, symbol.returnType});
 			m_supportCommands.insert_or_assign(dependency.fileName + "::" + name, symbol);
 			const bool hidden = (command.state & CT_IS_HIDED) != 0;
 			if (!hidden && m_hiddenSupportCommands.erase(name)) m_supportCommands.insert_or_assign(name, symbol);
@@ -2258,6 +2288,7 @@ private:
 		}
 		for (const auto& constant : metadata.constants) {
 			const auto name = NormalizeTypeName(constant.name);
+			supportConstants.Add(name, {libraryId, static_cast<std::int32_t>(constant.index)});
 			if (!name.empty()) m_supportConstants.insert_or_assign(name, SupportLibraryConstantInfo{ libraryId, static_cast<std::int32_t>(constant.index) });
 		}
 	}
@@ -2303,6 +2334,7 @@ struct BodySwitchCase {
 	bool mask = false;
 	std::string code;
 	std::vector<BodyStatement> block;
+	size_t line = 0;
 };
 
 enum class BodyStatementKind {
@@ -2330,6 +2362,8 @@ struct BodyStatement {
 	std::vector<BodySwitchCase> cases;
 	std::vector<BodyStatement> defaultBlock;
 	bool explicitMaskedExpression = false;
+	size_t line = 0;
+	size_t endLine = 0;
 };
 
 int CountIndentLevel(const std::string& line)
@@ -2437,6 +2471,41 @@ bool StartsWithBodyCall(const std::string& code, const std::string_view token)
 bool IsSwitchStartCode(const std::string& code)
 {
 	return code == ".判断开始" || StartsWithBodyCall(code, ".判断开始");
+}
+
+// 旧格式的循环尾和判断分支也可带引号；在进入统一语法分析前明确其开头。
+void NormalizeLegacyFlow(std::vector<std::string>& lines)
+{
+	for (size_t i = 0; i < lines.size(); ++i) {
+		const auto opener = StripIndent(lines[i]);
+		if (!opener.starts_with("' .")) continue;
+		size_t next = i + 1;
+		while (next < lines.size() && IsBlankLine(lines[next])) ++next;
+		if (next == lines.size() || CountIndentLevel(lines[next]) != CountIndentLevel(lines[i])) continue;
+		const auto boundary = StripIndent(lines[next]);
+		const auto start = TrimAsciiCopy(opener.substr(2));
+		if (!boundary.starts_with("' .") || !source_text::IsMaskedFlowBoundary(start, TrimAsciiCopy(boundary.substr(2))))
+			continue;
+		// 带引号的分支本身也可能只是注释。只有配套的同层结束行才能消除歧义。
+		const auto head = start.substr(0, start.find_first_of(" \t("));
+		bool needsBranch = head == ".如果" || head == ".判断开始";
+		for (size_t j = next; j < lines.size(); ++j) {
+			if (IsBlankLine(lines[j]) || CountIndentLevel(lines[j]) > CountIndentLevel(lines[i])) continue;
+			if (CountIndentLevel(lines[j]) < CountIndentLevel(lines[i])) break;
+			auto code = StripIndent(lines[j]);
+			if (code.starts_with("' .")) code.erase(0, 2);
+			if (!source_text::IsMaskedFlowBoundary(start, code)) break;
+			const auto token = code.substr(0, code.find_first_of(" \t("));
+			if (token == ".判断") continue;
+			if (token == ".默认" || token == ".否则") {
+				needsBranch = false;
+				continue;
+			}
+			if (needsBranch) break;
+			lines[i].replace(lines[i].size() - opener.size(), 3, ".' ");
+			break;
+		}
+	}
 }
 
 bool MatchesBodyEndToken(const std::string& code, const std::unordered_set<std::string>& endTokens)
@@ -2874,7 +2943,7 @@ bool ParseSwitchBlock(
 {
 	BodyStatement statement;
 	statement.kind = BodyStatementKind::SwitchBlock;
-	statement.cases.push_back(BodySwitchCase{ firstMask, firstCaseCode, {} });
+	statement.cases.push_back(BodySwitchCase{ firstMask, firstCaseCode, {}, index - 1 });
 
 	if (!ParseBodyBlock(
 			lines,
@@ -2923,6 +2992,7 @@ bool ParseSwitchBlock(
 
 		BodySwitchCase nextCase;
 		nextCase.mask = mask;
+		nextCase.line = index;
 		nextCase.code = code.substr(1);
 		++index;
 		if (!ParseBodyBlock(
@@ -3000,41 +3070,33 @@ bool ParseBodyBlock(
 			break;
 		}
 
-		// 连续同缩进的纯注释是文本，不因内容包含流程关键字而变成嵌套块。
-		// 若后续存在缩进子体，仍按原生屏蔽流程处理，避免激活其中的语句。
-		size_t commentEnd = index;
-		while (commentEnd < lines.size() && CountIndentLevel(lines[commentEnd]) == currentIndent) {
-			// 显式停用流程不是普通注释，空流程体也不能被注释段吞掉。
-			const auto control = StripIndent(lines[commentEnd]);
-			if (StartsWith(control, ".' ") || StartsWith(control, ".判断开始断 (")) break;
-			bool commentMask = false;
-			std::string commentCode;
-			ExtractMaskPrefix(lines[commentEnd], commentMask, commentCode);
-			if (!commentMask || MatchesBodyEndToken(TrimAsciiCopy(commentCode), endTokens)) break;
-			++commentEnd;
-		}
-		size_t afterComments = commentEnd;
-		while (afterComments < lines.size() && IsBlankLine(lines[afterComments])) ++afterComments;
-		if (commentEnd > index + 1 &&
-			(afterComments == lines.size() || CountIndentLevel(lines[afterComments]) <= currentIndent)) {
-			while (index < commentEnd) {
-				bool commentMask = false;
-				std::string commentCode;
-				ExtractMaskPrefixPreserveIndent(StripExpectedIndent(lines[index++], expectedIndent), commentMask, commentCode);
-				outStatements.push_back(BodyStatement{BodyStatementKind::Raw, commentMask, false, TrimRightAsciiCopy(commentCode)});
-			}
-			continue;
-		}
-
 		const std::string effectiveLine = DecodeEscapedBodyLineForIndent(rawLine, expectedIndent);
 		bool mask = false;
 		std::string code;
 		ExtractMaskPrefix(effectiveLine, mask, code);
 		if (!mask) code = NormalizeSourceParentheses(code);
 		const std::string trimmedCode = TrimAsciiCopy(code);
-		if (!StartsWith(trimmedCode, ".")) {
+		// 旧式手写屏蔽流程只认缩进子体或同层的真实边界。普通引号注释
+		// 既不能结束外层流程，也不能与另一条普通注释组成空流程。
+		bool quotedComment = mask && StartsWith(StripIndent(effectiveLine), "' ");
+		if (quotedComment && trimmedCode.starts_with(".")) {
+			size_t next = index + 1;
+			while (next < lines.size() && IsBlankLine(lines[next])) ++next;
+			if (next < lines.size()) {
+				const auto indent = CountIndentLevel(lines[next]);
+				bool masked = false;
+				std::string boundary;
+				ExtractMaskPrefix(lines[next], masked, boundary);
+				if (indent > currentIndent || (indent == currentIndent &&
+					!StripIndent(lines[next]).starts_with("' ") &&
+					source_text::IsMaskedFlowBoundary(trimmedCode, TrimAsciiCopy(boundary))))
+					quotedComment = false;
+			}
+		}
+		if (quotedComment || !StartsWith(trimmedCode, ".")) {
 			if (StartsWith(StripIndent(effectiveLine), ".' ")) {
 				BodyStatement statement{BodyStatementKind::Raw, true, false, code};
+				statement.line = index;
 				statement.explicitMaskedExpression = true;
 				outStatements.push_back(std::move(statement));
 				++index;
@@ -3046,6 +3108,7 @@ bool ParseBodyBlock(
 			rawCode = TrimRightAsciiCopy(rawCode);
 			if (!rawMask) rawCode = NormalizeSourceParentheses(rawCode);
 			outStatements.push_back(BodyStatement{ BodyStatementKind::Raw, rawMask, false, std::move(rawCode) });
+			outStatements.back().line = index;
 			++index;
 			continue;
 		}
@@ -3056,6 +3119,7 @@ bool ParseBodyBlock(
 
 		if (StartsWithBodyCall(code, ".如果真")) {
 			BodyStatement statement;
+			statement.line = index;
 			statement.kind = BodyStatementKind::IfTrue;
 			statement.mask = mask;
 			statement.code = code.substr(1);
@@ -3091,6 +3155,7 @@ bool ParseBodyBlock(
 
 		if (StartsWithBodyCall(code, ".如果")) {
 			BodyStatement statement;
+			statement.line = index;
 			statement.kind = BodyStatementKind::IfElse;
 			statement.mask = mask;
 			statement.code = code.substr(1);
@@ -3151,6 +3216,7 @@ bool ParseBodyBlock(
 
 		if (StartsWithBodyCall(code, ".判断循环首")) {
 			BodyStatement statement;
+			statement.line = index;
 			statement.kind = BodyStatementKind::WhileLoop;
 			statement.mask = mask;
 			statement.code = code.substr(1);
@@ -3180,6 +3246,7 @@ bool ParseBodyBlock(
 				}
 				return false;
 			}
+			statement.endLine = index;
 			statement.maskOnEnd = endMask;
 			statement.fixedEndComment = split->second;
 			++index;
@@ -3189,6 +3256,7 @@ bool ParseBodyBlock(
 
 		if (StartsWithBodyCall(code, ".循环判断首")) {
 			BodyStatement statement;
+			statement.line = index;
 			statement.kind = BodyStatementKind::DoWhileLoop;
 			statement.mask = mask;
 			const auto split = SplitFixedCodeComment(code);
@@ -3209,6 +3277,7 @@ bool ParseBodyBlock(
 			bool endMask = false;
 			std::string endCode;
 			ExtractMaskPrefix(lines[index], endMask, endCode);
+			statement.endLine = index;
 			statement.maskOnEnd = endMask;
 			const auto endSplit = SplitFixedCodeComment(TrimAsciiCopy(endCode));
 			if (!endSplit.has_value() || !StartsWith(endSplit->first, ".循环判断尾")) {
@@ -3228,6 +3297,7 @@ bool ParseBodyBlock(
 
 		if (StartsWithBodyCall(code, ".计次循环首")) {
 			BodyStatement statement;
+			statement.line = index;
 			statement.kind = BodyStatementKind::CounterLoop;
 			statement.mask = mask;
 			statement.code = code.substr(1);
@@ -3257,6 +3327,7 @@ bool ParseBodyBlock(
 				}
 				return false;
 			}
+			statement.endLine = index;
 			statement.maskOnEnd = endMask;
 			statement.fixedEndComment = split->second;
 			++index;
@@ -3266,6 +3337,7 @@ bool ParseBodyBlock(
 
 		if (StartsWithBodyCall(code, ".变量循环首")) {
 			BodyStatement statement;
+			statement.line = index;
 			statement.kind = BodyStatementKind::ForLoop;
 			statement.mask = mask;
 			statement.code = code.substr(1);
@@ -3295,6 +3367,7 @@ bool ParseBodyBlock(
 				}
 				return false;
 			}
+			statement.endLine = index;
 			statement.maskOnEnd = endMask;
 			statement.fixedEndComment = split->second;
 			++index;
@@ -3312,6 +3385,7 @@ bool ParseBodyBlock(
 		}
 
 		outStatements.push_back(BodyStatement{ BodyStatementKind::Raw, mask, false, code });
+		outStatements.back().line = index;
 		++index;
 	}
 	// 与空子程序一致，IDE 的空分支/循环体也需要一个原生空白行用于光标和流程线。
@@ -3992,6 +4066,9 @@ struct NativeConstantSymbol {
 };
 
 struct NativeObjectMethodEncodeContext : CallableBindingTables {
+	BindingCandidates functions, variables, constants, locals;
+	std::unordered_map<std::int32_t, BindingCandidates> members;
+	MethodReferenceBinding binding;
 	std::unordered_map<std::string, NativeObjectVariableSymbol> variablesByName;
 	std::unordered_map<std::int32_t, std::unordered_map<std::string, NativeObjectMemberSymbol>> membersByOwnerType;
 	std::unordered_map<std::string, NativeConstantSymbol> constantsByName;
@@ -4527,6 +4604,11 @@ bool TryResolveNativeMember(
 			members != context.membersByOwnerType.end()) {
 			if (const auto member = members->second.find(name); member != members->second.end()) {
 				outMember = member->second;
+				if (const auto table = context.members.find(owner); table != context.members.end()) {
+					const auto target = context.binding.Choose(name, "member", {-2, outMember.id, outMember.typeId},
+						table->second.Find(name));
+					outMember = {target.id, owner, target.type};
+				}
 				return outMember.id != 0;
 			}
 		}
@@ -4534,6 +4616,12 @@ bool TryResolveNativeMember(
 		if (context.typeResolver != nullptr &&
 			context.typeResolver->TryResolveSupportTypeMember(owner, rawMemberName, member)) {
 			outMember = NativeObjectMemberSymbol{ member.id, owner, member.typeId };
+			const auto table = context.typeResolver->supportMembers.find(owner);
+			if (table != context.typeResolver->supportMembers.end()) {
+				const auto target = context.binding.Choose(name, "member",
+					{static_cast<std::int16_t>((owner >> 16) - 1), member.id, member.typeId}, table->second.Find(name));
+				if (target.id != member.id) outMember = {target.id, owner, target.type};
+			}
 			return true;
 		}
 		const auto base = context.baseTypes.find(owner);
@@ -4571,8 +4659,11 @@ bool ParseNativeVariableAccessExpression(
 	const auto variableIt = context.variablesByName.find(TypeResolver::NormalizeTypeName(baseName));
 	outAccess.baseName = baseName;
 	if (variableIt != context.variablesByName.end() && variableIt->second.id != 0) {
-		outAccess.base = variableIt->second;
-		outAccess.typeId = variableIt->second.typeId;
+		const auto target = context.binding.Choose(baseName, "variable",
+			{-2, variableIt->second.id, variableIt->second.typeId},
+			context.variables.Find(baseName), context.locals.Find(baseName));
+		outAccess.base = {target.id, target.type};
+		outAccess.typeId = target.type;
 	}
 	else {
 		// 无声明变量遮蔽时，允许省略当前窗口的属性限定名称。
@@ -4732,6 +4823,14 @@ bool TryResolveNativeFunction(
 			return std::nullopt;
 		});
 	outSymbol = resolved.value_or(CallableSymbol{});
+	if (resolved && !resolved->qualified) {
+		const auto key = TypeResolver::NormalizeTypeName(rawName);
+		const auto target = context.binding.Choose(key, "function",
+			{resolved->libraryId, resolved->methodId, resolved->returnType},
+			context.functions.Find(key), context.typeResolver ? context.typeResolver->supportCommands.Find(key) : nullptr);
+		if (target.id != resolved->methodId || target.library != resolved->libraryId)
+			outSymbol = {target.library, target.id, target.type};
+	}
 	return resolved.has_value();
 }
 
@@ -4907,10 +5006,11 @@ bool TryEncodeNativeOperatorCall(
 	std::vector<std::int32_t>& methodReferences,
 	std::vector<std::int32_t>& variableReferences,
 	std::vector<std::int32_t>& constantReferences,
-	std::string* outError)
+	std::string* outError, const BodyStatement* statement)
 {
-	writer.WriteU8(0x21);
-	WriteNativeCallHeader(writer, methodId, 0, 0);
+	writer.WriteU8(statement ? 0x6A : 0x21);
+	WriteNativeCallHeader(writer, methodId, 0, statement && statement->mask ? 0x20 : 0,
+		statement ? statement->fixedComment : std::nullopt);
 	writer.WriteU8(0x36);
 	for (const auto& arg : args) {
 		if (!TryEncodeNativeExpression(arg, context, writer, methodReferences, variableReferences, constantReferences, outError)) {
@@ -4928,14 +5028,14 @@ bool TryEncodeNativeOperatorExpression(
 	std::vector<std::int32_t>& methodReferences,
 	std::vector<std::int32_t>& variableReferences,
 	std::vector<std::int32_t>& constantReferences,
-	std::string* outError)
+	std::string* outError, const BodyStatement* statement = nullptr)
 {
 	std::vector<std::string> parts;
 	if (TrySplitTopLevelExpressionByToken(expression, "||", parts) && parts.size() > 1) {
-		return TryEncodeNativeOperatorCall(46, parts, context, writer, methodReferences, variableReferences, constantReferences, outError);
+		return TryEncodeNativeOperatorCall(46, parts, context, writer, methodReferences, variableReferences, constantReferences, outError, statement);
 	}
 	if (TrySplitTopLevelExpressionByToken(expression, "&&", parts) && parts.size() > 1) {
-		return TryEncodeNativeOperatorCall(45, parts, context, writer, methodReferences, variableReferences, constantReferences, outError);
+		return TryEncodeNativeOperatorCall(45, parts, context, writer, methodReferences, variableReferences, constantReferences, outError, statement);
 	}
 
 	constexpr std::array<std::pair<std::string_view, std::int32_t>, 7> kBinaryOperators = {
@@ -4966,7 +5066,7 @@ bool TryEncodeNativeOperatorExpression(
 		parts = { TrimAsciiCopy(expression.substr(0, comparisonPosition)),
 			TrimAsciiCopy(expression.substr(comparisonPosition + comparisonLength)) };
 		return TryEncodeNativeOperatorCall(comparisonMethod, parts, context, writer,
-			methodReferences, variableReferences, constantReferences, outError);
+			methodReferences, variableReferences, constantReferences, outError, statement);
 	}
 
 	size_t binaryMinusPos = std::string::npos;
@@ -4976,13 +5076,13 @@ bool TryEncodeNativeOperatorExpression(
 	if (!plusPositions.empty() && (!hasMinus || plusPositions.back() > binaryMinusPos)) {
 		const size_t pos = plusPositions.back();
 		parts = { TrimAsciiCopy(expression.substr(0, pos)), TrimAsciiCopy(expression.substr(pos + 1)) };
-		return TryEncodeNativeOperatorCall(19, parts, context, writer, methodReferences, variableReferences, constantReferences, outError);
+		return TryEncodeNativeOperatorCall(19, parts, context, writer, methodReferences, variableReferences, constantReferences, outError, statement);
 	}
 	if (hasMinus) {
 		std::vector<std::string> minusParts;
 		minusParts.push_back(TrimAsciiCopy(expression.substr(0, binaryMinusPos)));
 		minusParts.push_back(TrimAsciiCopy(expression.substr(binaryMinusPos + 1)));
-		return TryEncodeNativeOperatorCall(20, minusParts, context, writer, methodReferences, variableReferences, constantReferences, outError);
+		return TryEncodeNativeOperatorCall(20, minusParts, context, writer, methodReferences, variableReferences, constantReferences, outError, statement);
 	}
 
 		size_t multiplicativePosition = std::string::npos;
@@ -5000,14 +5100,14 @@ bool TryEncodeNativeOperatorExpression(
 		parts = { TrimAsciiCopy(expression.substr(0, multiplicativePosition)),
 			TrimAsciiCopy(expression.substr(multiplicativePosition + 1)) };
 		return TryEncodeNativeOperatorCall(multiplicativeMethod, parts, context, writer,
-			methodReferences, variableReferences, constantReferences, outError);
+			methodReferences, variableReferences, constantReferences, outError, statement);
 	}
 
 	if (!expression.empty() && expression.front() == '-' && IsUnaryMinusContext(expression, 0)) {
 		std::vector<std::string> unaryArgs;
 		unaryArgs.push_back(TrimAsciiCopy(expression.substr(1)));
 		return !unaryArgs.front().empty() &&
-			TryEncodeNativeOperatorCall(21, unaryArgs, context, writer, methodReferences, variableReferences, constantReferences, outError);
+			TryEncodeNativeOperatorCall(21, unaryArgs, context, writer, methodReferences, variableReferences, constantReferences, outError, statement);
 	}
 
 	return false;
@@ -5186,29 +5286,26 @@ bool TryEncodeNativeExpression(
 			writer.WriteI32(retired->second.id);
 			return true;
 		}
-		const auto constantIt = context.constantsByName.find(TypeResolver::NormalizeTypeName(constantName));
-		if (constantIt != context.constantsByName.end() && constantIt->second.id != 0) {
-			if (constantIt->second.libraryId == -2) {
-				// IDE 常量引用表只存放 0x1B 工程常量，不包含支持库常量和枚举。
+		const auto key = TypeResolver::NormalizeTypeName(constantName);
+		const auto constantIt = context.constantsByName.find(key);
+		SupportLibraryConstantInfo support;
+		if (constantIt != context.constantsByName.end() ||
+			(context.typeResolver && context.typeResolver->TryResolveSupportConstant(key, support))) {
+			const auto target = context.binding.Choose(key, "constant",
+				constantIt != context.constantsByName.end()
+					? BindingTarget{-2, constantIt->second.id} : BindingTarget{support.libraryId, support.constantId},
+				context.constants.Find(key), context.typeResolver ? context.typeResolver->supportConstants.Find(key) : nullptr);
+			if (target.library == -2) {
 				constantReferences.push_back(static_cast<std::int32_t>(writer.position()));
 				writer.WriteU8(0x1B);
-				writer.WriteI32(constantIt->second.id);
+				writer.WriteI32(target.id);
 			}
 			else {
 				writer.WriteU8(0x1C);
-				writer.WriteI16(static_cast<std::int16_t>(constantIt->second.libraryId + 1));
-				writer.WriteI16(static_cast<std::int16_t>(constantIt->second.id + 1));
+				writer.WriteI16(static_cast<std::int16_t>(target.library + 1));
+				writer.WriteI16(static_cast<std::int16_t>(target.id + 1));
 			}
 			return true;
-		}
-		if (context.typeResolver != nullptr) {
-			SupportLibraryConstantInfo constantInfo;
-			if (context.typeResolver->TryResolveSupportConstant(constantName, constantInfo)) {
-				writer.WriteU8(0x1C);
-				writer.WriteI16(static_cast<std::int16_t>(constantInfo.libraryId + 1));
-				writer.WriteI16(static_cast<std::int16_t>(constantInfo.constantId + 1));
-				return true;
-			}
 		}
 		if (outError != nullptr) {
 			*outError = "constant_not_found: " + constantName;
@@ -5636,6 +5733,20 @@ bool TryEncodeNativeRawStatementLine(
 	if (TryEncodeNativeFunctionCallStatementLine(statement, context, outExpression, &lastError)) {
 		return true;
 	}
+	// 原生操作符本身也是核心库调用，允许单独作为语句。参数由表达式
+	// 编码器重新生成，语句头使用与其它命令同样的标志和注释布局。
+	const auto parsed = ParseSourceExpression(statement.code);
+	if (parsed.IsValid() && parsed.root->kind == SourceExpressionKind::Binary) {
+		ByteWriter writer;
+		outExpression = {};
+		std::string error;
+		if (TryEncodeNativeOperatorExpression(NormalizeNativeOperatorSyntaxForParsing(statement.code), context,
+				writer, outExpression.methodReferences, outExpression.variableReferences,
+				outExpression.constantReferences, &error, &statement)) {
+			outExpression.data = writer.TakeBytes();
+			return true;
+		}
+	}
 	if (outError != nullptr) {
 		size_t assignmentOffset = std::string::npos;
 		size_t assignmentLength = 0;
@@ -5796,6 +5907,7 @@ bool WriteBlockWithStructuredControlEncoding(
 	};
 
 	for (const auto& statement : statements) {
+		context.binding.At(statement.line);
 		switch (statement.kind) {
 		case BodyStatementKind::Raw:
 			writeRaw(statement);
@@ -5919,6 +6031,7 @@ bool WriteBlockWithStructuredControlEncoding(
 			break;
 		}
 		case BodyStatementKind::DoWhileLoop: {
+			context.binding.At(statement.endLine);
 			EncodedNativeExpression tail;
 			std::string encodeError;
 			const bool encoded =
@@ -6036,6 +6149,7 @@ bool WriteBlockWithStructuredControlEncoding(
 			writer.BeginBlock(4);
 			writer.WriteMarker(0x6D);
 			for (const auto& caseItem : statement.cases) {
+				context.binding.At(caseItem.line);
 				EncodedNativeExpression header;
 				std::string encodeError;
 				const bool encoded =
@@ -7325,15 +7439,15 @@ std::string FormatPageSyntaxError(
 {
 	std::ostringstream stream;
 	stream << "source_syntax_error: file="
-		<< BuildSourceLocationLabel(page.sourcePath, page.typeName, page.name)
+		<< LocalTextToUtf8(BuildSourceLocationLabel(page.sourcePath, page.typeName, page.name))
 		<< ", line=" << ToDisplayLineNumber(lineIndex)
-		<< ", page_type=" << page.typeName
-		<< ", page_name=" << page.name;
+		<< ", page_type=" << LocalTextToUtf8(page.typeName)
+		<< ", page_name=" << LocalTextToUtf8(page.name);
 	if (!methodName.empty()) {
-		stream << ", method=" << methodName;
+		stream << ", method=" << LocalTextToUtf8(methodName);
 	}
 	if (!detail.empty()) {
-		stream << ", detail=" << detail;
+		stream << ", detail=" << LocalTextToUtf8(detail);
 	}
 	return stream.str();
 }
@@ -8203,6 +8317,7 @@ bool ParseProgramPage(const Page& page, const std::unordered_set<std::string>& f
 				++index;
 			}
 
+			if (page.legacyFlow) NormalizeLegacyFlow(method.bodyLines);
 			if (!method.bodyLines.empty()) {
 				RestoreMethod methodProbe;
 				std::string methodError;
@@ -9077,6 +9192,7 @@ Document BuildDocumentFromBundle(const ProjectBundle& bundle)
 	for (const auto& file : bundle.sourceFiles) {
 		Page page;
 		page.typeName = "程序集";
+		page.legacyFlow = file.displayedContent.empty();
 		page.name = file.logicalName;
 		page.sourcePath = file.relativePath;
 		page.lines = SplitLines(RemoveUtf8Bom(file.content));
@@ -9194,7 +9310,7 @@ bool ResolveDependencyModulePath(
 	outResolvedPath.clear();
 	for (const auto& candidate : BuildModuleFileLookupCandidates(Utf8PathToPath(sourcePath), LocalTextToUtf8(modulePathText))) {
 		std::error_code ec;
-		if (!std::filesystem::exists(candidate, ec)) {
+		if (!std::filesystem::is_regular_file(candidate, ec)) {
 			continue;
 		}
 		outResolvedPath = PathToUtf8(candidate);
@@ -9217,6 +9333,27 @@ bool HaveSameEComDependencyIdentities(const ProjectBundle& left, const ProjectBu
 			lhs[index]->reExport != rhs[index]->reExport) return false;
 	}
 	return true;
+}
+
+// 语义编码使用显示名。只有保留为未检查文本的引用仍需要由编译器按名称查找。
+bool HasUnexaminedReference(const RestoreMethod& method, const std::string& name)
+{
+	const auto& bytes = method.expressionData;
+	if (bytes.empty() || std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()).find(name) ==
+		std::string_view::npos) return false;
+	std::vector<std::int32_t> offsets;
+	if (!DecodeNativeLineOffsets(method.lineOffset, offsets)) return true;
+	for (const size_t start : offsets) {
+		// 行头为标记、命令号、库号、标志，之后是带长度的未检查文本。
+		if (start > bytes.size() || bytes.size() - start < 13 || !(bytes[start + 7] & 0x40)) continue;
+		std::uint32_t size;
+		std::memcpy(&size, bytes.data() + start + 9, sizeof(size));
+		if (size <= 1 || size > bytes.size() - start - 13) continue;
+		const std::string text(reinterpret_cast<const char*>(bytes.data() + start + 13), size - 1);
+		if (text.find(name) != std::string::npos && RewriteSourceIdentifiers(text, {{name, ""}}) != text)
+			return true;
+	}
+	return false;
 }
 
 bool BuildRestoreModel(
@@ -9261,13 +9398,27 @@ bool BuildRestoreModel(
 				});
 			}
 		}
-		if (!item.isSupportLibrary && item.resolvedPath.empty()) {
-			ResolveDependencyModulePath(document.sourcePath, item.path, item.resolvedPath);
+		if (!item.isSupportLibrary) {
+			std::string resolved;
+			if (ResolveDependencyModulePath(document.sourcePath, item.path, resolved))
+				item.resolvedPath = std::move(resolved);
 		}
 		model.dependencies.push_back(std::move(item));
 	}
 	if (bundle != nullptr) {
 		ApplyNativeDependencyDefinedIds(originalBundle != nullptr ? *originalBundle : *bundle, model.dependencies);
+	}
+	for (auto& dependency : model.dependencies) {
+		if (!dependency.originalFileStamp) continue;
+		// 只有 IDE 依原引用实际命中的文件与当前使用的文件相同，才能保留原记录。
+		for (const auto& candidate : BuildIdeModuleLookupCandidates(
+				Utf8PathToPath(document.sourcePath), LocalTextToUtf8(dependency.path))) {
+			std::error_code ec;
+			if (!std::filesystem::is_regular_file(candidate, ec)) continue;
+			dependency.keepOriginalModulePath = std::filesystem::equivalent(
+				candidate, Utf8PathToPath(dependency.resolvedPath), ec);
+			break;
+		}
 	}
 	AssignDependencyChildIdSpans(model.dependencies);
 
@@ -9511,6 +9662,14 @@ bool BuildRestoreModel(
 			return nativeTypeId;
 		}
 		if (const std::int32_t typeId = resolver.ResolveTypeId(typeName); typeId != 0) {
+			// 多个依赖有同名类型时，未改名的声明仍使用宿主中有效的原类型。
+			if (const auto* candidates = resolver.types.Find(typeName); candidates && candidates->size() > 1) {
+				const bool addedType = originalBundle && !originalBundle->nativeNames.contains(typeId) &&
+					(std::any_of(parsedClasses.begin(), parsedClasses.end(), [&](const auto& c) { return c.name == typeName; }) ||
+					 std::any_of(parsedStructs.begin(), parsedStructs.end(), [&](const auto& t) { return t.name == typeName; }));
+				for (const auto& candidate : *candidates)
+					if (candidate.id == nativeTypeId) return addedType ? typeId : nativeTypeId;
+			}
 			return typeId;
 		}
 		// 未修改声明可复用原生类型 ID；新声明或改名后的未知类型必须失败。
@@ -9523,12 +9682,13 @@ bool BuildRestoreModel(
 		const bool allowStatic,
 		const bool allowPublic,
 		const std::optional<std::int32_t> explicitId,
-		const std::int32_t nativeTypeId = 0) {
+		const std::int32_t nativeTypeId = 0,
+		const std::optional<std::int32_t> dependencyTypeId = std::nullopt) {
 		RestoreVariable variable;
 		variable.id = explicitId.value_or(allocator.Alloc(idType));
 		variable.name = definition.name;
 		variable.comment = definition.comment;
-		variable.dataType = resolveTypeIdWithNativeFallback(definition.typeName, nativeTypeId);
+		variable.dataType = dependencyTypeId ? *dependencyTypeId : resolveTypeIdWithNativeFallback(definition.typeName, nativeTypeId);
 		variable.attr = BuildVariableAttr(definition, allowStatic, allowPublic);
 		variable.arrayBounds = ParseArrayBounds(definition.arrayText);
 		return variable;
@@ -9939,11 +10099,6 @@ bool BuildRestoreModel(
 		if (preserveDefinedIds) {
 			dependencyIds.ObserveAll(allocator);
 		}
-		const auto convertDependencyVariable = [&](const ParsedVariableDef& definition, const std::int32_t idType, const bool allowStatic, const bool allowPublic) {
-			const std::int32_t variableId = dependencyIds.AllocChild(allocator, idType);
-			return convertVariableWithId(definition, idType, allowStatic, allowPublic, variableId);
-		};
-
 		Document dependencyDocument = BuildDocumentFromBundle(dependencyBundle);
 		std::vector<ParsedClassDef> dependencyClasses;
 		std::vector<ParsedVariableDef> dependencyGlobals;
@@ -10053,13 +10208,6 @@ bool BuildRestoreModel(
 			}
 			dependencyImportedStructSymbolsByIndex[structIndex] = importedStructSymbol;
 			dependencyNativeStructSnapshotsByIndex[structIndex] = nativeSnapshot;
-			const std::int32_t preferredTypeId =
-				importedStructSymbol != nullptr && importedStructSymbol->id != 0
-					? importedStructSymbol->id
-					: (nativeSnapshot != nullptr ? nativeSnapshot->id : 0);
-			if (preferredTypeId != 0) {
-				resolver.RegisterUserType(dependencyStructs[structIndex].name, preferredTypeId);
-			}
 		}
 
 		const auto isDependencyStructIdInDefinedRanges = [&](const std::int32_t typeId) {
@@ -10189,8 +10337,19 @@ bool BuildRestoreModel(
 		};
 		std::vector<ImportedDependencyStructBinding> importedDependencyStructBindings;
 		importedDependencyStructBindings.reserve(importedDependencyStructIndices.size());
-		std::int32_t rangeStart = 0;
-		std::int32_t rangeCount = 0;
+		// 参数和隐藏类也会占用宿主编号，逐个记录实际导入的顶层声明，
+		// 仅合并连续的同类编号，不能由首项加声明数推算整个模块的范围。
+		const auto recordImportedId = [&](const std::int32_t id) {
+			if (preserveDefinedIds) return;
+			if (!dependency.definedIds.empty()) {
+				auto& last = dependency.definedIds.back();
+				if (last.start + last.count == id) {
+					++last.count;
+					return;
+				}
+			}
+			appendDefinedIdRange(dependency, id, 1);
+		};
 		for (const size_t parsedStructIndex : importedDependencyStructIndices) {
 			const auto& parsedStruct = dependencyStructs[parsedStructIndex];
 			const auto* importedStructSymbol = parsedStructIndex < dependencyImportedStructSymbolsByIndex.size()
@@ -10247,20 +10406,12 @@ bool BuildRestoreModel(
 				importedStructSymbol,
 				nativeSnapshot,
 			});
-			if (rangeStart == 0) {
-				rangeStart = model.structs[modelStructIndex].id;
-			}
-			++rangeCount;
-		}
-		if (!preserveDefinedIds) {
-			appendDefinedIdRange(dependency, rangeStart, rangeCount);
+			recordImportedId(model.structs[modelStructIndex].id);
 		}
 
 		std::unordered_map<std::string, size_t> importedClassModelIndices;
 		std::vector<std::pair<std::string, size_t>> importedClassModelOrder;
 		size_t hiddenTempClassIndex = (std::numeric_limits<size_t>::max)();
-		rangeStart = 0;
-		rangeCount = 0;
 		{
 			RestoreClass hiddenTemp;
 			const auto hiddenNativeIt = nativeClassBindings.find(TypeResolver::NormalizeTypeName("__HIDDEN_TEMP_MOD__"));
@@ -10279,8 +10430,7 @@ bool BuildRestoreModel(
 			hiddenTemp.isHidden = true;
 			hiddenTempClassIndex = model.classes.size();
 			model.classes.push_back(std::move(hiddenTemp));
-			rangeStart = model.classes.back().id;
-			rangeCount = 1;
+			recordImportedId(model.classes.back().id);
 		}
 		for (const auto& parsedClass : dependencyClasses) {
 			if (parsedClass.isFormClass || (!parsedClass.isPublic &&
@@ -10305,12 +10455,9 @@ bool BuildRestoreModel(
 			importedClassModelOrder.emplace_back(normalizedClassName, model.classes.size());
 			model.classes.push_back(std::move(item));
 			if (parsedClass.isUserClass || parsedClass.isFormClass) {
-			resolver.RegisterUserType(parsedClass.name, model.classes.back().id);
-		}
-			++rangeCount;
-		}
-		if (!preserveDefinedIds) {
-			appendDefinedIdRange(dependency, rangeStart, rangeCount);
+				resolver.RegisterUserType(parsedClass.name, model.classes.back().id);
+			}
+			recordImportedId(model.classes.back().id);
 		}
 
 		// 外部模块可能已改名或删去旧接口；工程中的既有导入身份不能随之消失。
@@ -10344,9 +10491,40 @@ bool BuildRestoreModel(
 			model.classes.push_back(std::move(item));
 		}
 
+		std::unordered_map<std::string, size_t> privateDependencyTypes;
+		std::vector<std::pair<const ParsedClassDef*, size_t>> privateDependencyClasses;
+		const auto resolveDependencyType = [&](const std::string& rawName) -> std::int32_t {
+			const auto name = TypeResolver::NormalizeTypeName(rawName);
+			if (const auto id = resolver.ResolveTypeId(name); id != 0) return id;
+			if (const auto imported = privateDependencyTypes.find(name); imported != privateDependencyTypes.end())
+				return model.classes[imported->second].id;
+			const auto source = dependencyClassByName.find(name);
+			if (source == dependencyClassByName.end() || !source->second->isUserClass)
+				return ensureTypeId(rawName);
+
+			// 私有类可出现在模块声明的类型布局里。只为该模块绑定其真实声明，
+			// 不将这个名称注册为工程中的公开类型，也不带入模块方法实现。
+			RestoreClass item;
+			item.id = allocator.Alloc(epl_system_id::kTypeClass);
+			item.name = source->second->name;
+			item.comment = source->second->comment;
+			item.baseClass = -1;
+			item.isHidden = true;
+			const size_t index = model.classes.size();
+			privateDependencyTypes.emplace(name, index);
+			privateDependencyClasses.emplace_back(source->second, index);
+			appendDefinedIdRange(dependency, item.id, 1);
+			model.classes.push_back(std::move(item));
+			return model.classes[index].id;
+		};
+		const auto convertDependencyVariableWithId = [&](const ParsedVariableDef& definition,
+			const std::int32_t idType, const std::int32_t id) {
+			return convertVariableWithId(definition, idType, false, false, id, 0,
+				resolveDependencyType(definition.typeName));
+		};
+
 		for (const auto& binding : importedDependencyStructBindings) {
 			const auto& parsedStruct = dependencyStructs[binding.parsedStructIndex];
-			auto& targetStruct = model.structs[binding.modelStructIndex];
 			for (size_t memberIndex = 0; memberIndex < parsedStruct.members.size(); ++memberIndex) {
 				const auto& member = parsedStruct.members[memberIndex];
 				std::int32_t preferredMemberId = 0;
@@ -10363,36 +10541,22 @@ bool BuildRestoreModel(
 					preferredMemberId != 0
 					? dependencyIds.AllocChild(allocator, epl_system_id::kTypeStructMember, preferredMemberId)
 					: dependencyIds.AllocChild(allocator, epl_system_id::kTypeStructMember);
-				targetStruct.members.push_back(convertVariableWithId(
-					member,
-					epl_system_id::kTypeStructMember,
-					false,
-					false,
-					memberId));
+				auto variable = convertDependencyVariableWithId(member, epl_system_id::kTypeStructMember, memberId);
+				model.structs[binding.modelStructIndex].members.push_back(std::move(variable));
 			}
 		}
 
-		rangeStart = 0;
-		rangeCount = 0;
 		for (const auto& variable : dependencyGlobals) {
 			if (!HasWordFlag(variable.flagsText, "公开")) {
 				continue;
 			}
 			const std::int32_t importedId = dependencyIds.AllocTopLevel(allocator, epl_system_id::kTypeGlobal);
-			RestoreVariable imported = convertVariableWithId(variable, epl_system_id::kTypeGlobal, false, false, importedId);
+			RestoreVariable imported = convertDependencyVariableWithId(variable, epl_system_id::kTypeGlobal, importedId);
 			imported.attr |= kGlobalAttrHidden;
-			if (rangeStart == 0) {
-				rangeStart = imported.id;
-			}
-			++rangeCount;
+			recordImportedId(imported.id);
 			model.globals.push_back(std::move(imported));
 		}
-		if (!preserveDefinedIds) {
-			appendDefinedIdRange(dependency, rangeStart, rangeCount);
-		}
 
-		rangeStart = 0;
-		rangeCount = 0;
 		for (const auto& parsedConstant : dependencyConstants) {
 			if (!parsedConstant.isPublic) {
 				continue;
@@ -10406,10 +10570,7 @@ bool BuildRestoreModel(
 			constant.name = parsedConstant.name;
 			constant.comment = parsedConstant.comment;
 			constant.valueText = parsedConstant.valueText;
-			if (rangeStart == 0) {
-				rangeStart = constant.id;
-			}
-			++rangeCount;
+			recordImportedId(constant.id);
 			model.constants.push_back(std::move(constant));
 		}
 		for (const auto& resource : dependencyBundle.resources) {
@@ -10427,18 +10588,10 @@ bool BuildRestoreModel(
 			constant.name = resource.logicalName;
 			constant.comment = resource.comment;
 			constant.rawData = resource.data;
-			if (rangeStart == 0) {
-				rangeStart = constant.id;
-			}
-			++rangeCount;
+			recordImportedId(constant.id);
 			model.constants.push_back(std::move(constant));
 		}
-		if (!preserveDefinedIds) {
-			appendDefinedIdRange(dependency, rangeStart, rangeCount);
-		}
 
-		rangeStart = 0;
-		rangeCount = 0;
 		for (const auto& parsedDll : dependencyDlls) {
 			if (!parsedDll.isPublic) {
 				continue;
@@ -10446,29 +10599,22 @@ bool BuildRestoreModel(
 			RestoreDll dll;
 			dll.id = dependencyIds.AllocTopLevel(allocator, epl_system_id::kTypeDll);
 			dll.attr = 0x4;
-			dll.returnType = ensureTypeId(parsedDll.returnTypeName);
+			dll.returnType = resolveDependencyType(parsedDll.returnTypeName);
 			dll.name = parsedDll.name;
 			dll.comment = parsedDll.comment;
 			dll.fileName = parsedDll.fileName;
 			dll.commandName = parsedDll.commandName;
 			for (const auto& param : parsedDll.params) {
-				dll.params.push_back(convertDependencyVariable(param, epl_system_id::kTypeDllParameter, false, false));
+				dll.params.push_back(convertDependencyVariableWithId(param, epl_system_id::kTypeDllParameter,
+					dependencyIds.AllocChild(allocator, epl_system_id::kTypeDllParameter)));
 			}
-			if (rangeStart == 0) {
-				rangeStart = dll.id;
-			}
-			++rangeCount;
+			recordImportedId(dll.id);
 			model.dlls.push_back(std::move(dll));
 		}
-		if (!preserveDefinedIds) {
-			appendDefinedIdRange(dependency, rangeStart, rangeCount);
-		}
 
-		rangeStart = 0;
-		rangeCount = 0;
 		const auto appendImportedMethod = [&](
 			const ParsedMethodDef& parsedMethod,
-			RestoreClass& ownerClass,
+			const size_t ownerIndex,
 			const bool preservePublic,
 			DependencyNativeClassBinding* nativeClass) {
 			const NativeDependencyMethodSymbol* nativeMethod =
@@ -10484,7 +10630,7 @@ bool BuildRestoreModel(
 				epl_system_id::kTypeMethod,
 				nativeMethod != nullptr ? nativeMethod->id : 0);
 			method.memoryAddress = nativeMethod != nullptr ? nativeMethod->memoryAddress : 0;
-			method.ownerClass = ownerClass.id;
+			method.ownerClass = model.classes[ownerIndex].id;
 			method.attr =
 				nativeMethod != nullptr && nativeMethod->attr != 0
 					? nativeMethod->attr
@@ -10496,7 +10642,7 @@ bool BuildRestoreModel(
 			method.returnType =
 				nativeMethod != nullptr && nativeMethod->returnType != 0
 					? nativeMethod->returnType
-					: ensureTypeId(parsedMethod.returnTypeName);
+					: resolveDependencyType(parsedMethod.returnTypeName);
 			method.name = parsedMethod.name;
 			method.comment = parsedMethod.comment;
 			method.lineOffset = nativeMethod != nullptr ? nativeMethod->lineOffset : std::vector<std::uint8_t>{};
@@ -10529,7 +10675,7 @@ bool BuildRestoreModel(
 					param.dataType =
 						nativeParam->dataType != 0
 							? nativeParam->dataType
-							: (parsedParam != nullptr ? ensureTypeId(parsedParam->typeName) : 0);
+						: (parsedParam != nullptr ? resolveDependencyType(parsedParam->typeName) : 0);
 					param.attr =
 						nativeParam->attr != 0 || parsedParam == nullptr
 							? nativeParam->attr
@@ -10545,19 +10691,11 @@ bool BuildRestoreModel(
 					method.params.push_back(std::move(param));
 				}
 				else if (parsedParam != nullptr) {
-					method.params.push_back(convertVariableWithId(
-						*parsedParam,
-						epl_system_id::kTypeLocal,
-						false,
-						false,
-						paramId));
+					method.params.push_back(convertDependencyVariableWithId(*parsedParam, epl_system_id::kTypeLocal, paramId));
 				}
 			}
-			ownerClass.functionIds.push_back(method.id);
-			if (rangeStart == 0) {
-				rangeStart = method.id;
-			}
-			++rangeCount;
+			model.classes[ownerIndex].functionIds.push_back(method.id);
+			recordImportedId(method.id);
 			model.methods.push_back(std::move(method));
 		};
 		if (!dependency.nativeMethods.empty()) {
@@ -10663,7 +10801,7 @@ bool BuildRestoreModel(
 				}
 				method.returnType = nativeMethod.returnType != 0
 					? nativeMethod.returnType
-					: (parsedMethod != nullptr ? ensureTypeId(parsedMethod->returnTypeName) : 0);
+					: (parsedMethod != nullptr ? resolveDependencyType(parsedMethod->returnTypeName) : 0);
 				method.name = nativeMethod.name;
 				method.comment = parsedMethod != nullptr ? parsedMethod->comment : std::string();
 				method.lineOffset = nativeMethod.lineOffset;
@@ -10693,7 +10831,7 @@ bool BuildRestoreModel(
 						param.id = paramId;
 						param.dataType = nativeParam->dataType != 0
 							? nativeParam->dataType
-							: (parsedParam != nullptr ? ensureTypeId(parsedParam->typeName) : 0);
+							: (parsedParam != nullptr ? resolveDependencyType(parsedParam->typeName) : 0);
 						param.attr =
 							nativeParam->attr != 0 || parsedParam == nullptr
 								? nativeParam->attr
@@ -10709,20 +10847,12 @@ bool BuildRestoreModel(
 						method.params.push_back(std::move(param));
 					}
 					else if (parsedParam != nullptr) {
-						method.params.push_back(convertVariableWithId(
-							*parsedParam,
-							epl_system_id::kTypeLocal,
-							false,
-							false,
-							paramId));
+						method.params.push_back(convertDependencyVariableWithId(*parsedParam, epl_system_id::kTypeLocal, paramId));
 					}
 				}
 
 				model.classes[ownerIndex].functionIds.push_back(method.id);
-				if (rangeStart == 0) {
-					rangeStart = method.id;
-				}
-				++rangeCount;
+				recordImportedId(method.id);
 				model.methods.push_back(std::move(method));
 			}
 		}
@@ -10743,7 +10873,7 @@ bool BuildRestoreModel(
 					if (!parsedMethod.isPublic) {
 						continue;
 					}
-					appendImportedMethod(parsedMethod, model.classes[ownerIndex], true, nativeClass);
+					appendImportedMethod(parsedMethod, ownerIndex, true, nativeClass);
 				}
 			}
 
@@ -10767,7 +10897,7 @@ bool BuildRestoreModel(
 							!addedMethodNames.insert(methodName).second) {
 							continue;
 						}
-						appendImportedMethod(parsedMethod, model.classes[modelIndex], true, nativeClass);
+						appendImportedMethod(parsedMethod, modelIndex, true, nativeClass);
 					}
 
 					const std::string baseClassName = TypeResolver::NormalizeTypeName(currentClass->baseClassName);
@@ -10779,16 +10909,31 @@ bool BuildRestoreModel(
 				}
 			}
 		}
-		if (!preserveDefinedIds) {
-			appendDefinedIdRange(dependency, rangeStart, rangeCount);
+		for (size_t pending = 0; pending < privateDependencyClasses.size(); ++pending) {
+			const auto [source, index] = privateDependencyClasses[pending];
+			const auto base = TypeResolver::NormalizeTypeName(source->baseClassName);
+			if (!base.empty() && base != "对象" && base != "<对象>") {
+				const auto baseId = resolveDependencyType(base);
+				model.classes[index].baseClass = baseId;
+			}
+			for (const auto& variable : source->vars) {
+				auto member = convertDependencyVariableWithId(variable, epl_system_id::kTypeClassMember,
+					dependencyIds.AllocChild(allocator, epl_system_id::kTypeClassMember));
+				model.classes[index].vars.push_back(std::move(member));
+			}
 		}
 		return true;
 	};
 
-	for (auto& dependency : model.dependencies) {
-		if (!dependency.isSupportLibrary && !importDependencyBundle(dependency)) {
-			return false;
-		}
+	// 仅同类模块声明之间按模块先后选择。
+	std::unordered_map<std::int32_t, size_t> moduleOrder;
+	for (size_t i = 0; i < model.dependencies.size(); ++i) {
+		auto& dependency = model.dependencies[i];
+		if (dependency.isSupportLibrary) continue;
+		const size_t firstMethod = model.methods.size(), firstDll = model.dlls.size();
+		if (!importDependencyBundle(dependency)) return false;
+		for (size_t j = firstMethod; j < model.methods.size(); ++j) moduleOrder.emplace(model.methods[j].id, i);
+		for (size_t j = firstDll; j < model.dlls.size(); ++j) moduleOrder.emplace(model.dlls[j].id, i);
 	}
 
 	// 依赖未变时，隐藏声明仍属于原工程；外部模块的新接口不能使历史身份消失。
@@ -11244,6 +11389,81 @@ bool BuildRestoreModel(
 		}
 	}
 
+	// 仅工程自身新增或改名的声明能遮蔽旧目标。模块变化和库顺序变化另行处理。
+	std::unordered_set<std::int32_t> projectIds;
+	for (auto i : localClassModelIndices) {
+		projectIds.insert(model.classes[i].id);
+		for (const auto& v : model.classes[i].vars) projectIds.insert(v.id);
+	}
+	for (const auto& methods : preparedLocalMethods)
+		for (const auto& method : methods) projectIds.insert(method.id);
+	for (auto i : localGlobalModelIndices) projectIds.insert(model.globals[i].id);
+	for (auto i : localDllModelIndices) projectIds.insert(model.dlls[i].id);
+	for (auto i : localConstantModelIndices) projectIds.insert(model.constants[i].id);
+	for (auto i : resourceModelIndices) projectIds.insert(model.constants[i].id);
+	for (auto i : localStructModelIndices)
+		for (const auto& v : model.structs[i].members) projectIds.insert(v.id);
+	const auto added = [&](std::int32_t id, const std::string& name, bool local = false) {
+		if (!originalBundle || (!local && !projectIds.contains(id))) return false;
+		const auto it = originalBundle->nativeNames.find(id);
+		return it == originalBundle->nativeNames.end() || it->second != name;
+	};
+	std::vector<std::int16_t> libraries;
+	if (originalBundle) {
+		for (const auto& old : originalBundle->dependencies) {
+			if (old.kind != DependencyKind::ELib) continue;
+			std::int16_t index = 0;
+			libraries.push_back(-1);
+			for (const auto& dependency : model.dependencies) {
+				if (!dependency.isSupportLibrary) continue;
+				if ((!old.guid.empty() && old.guid == dependency.guid) ||
+					(old.guid.empty() && old.fileName == dependency.fileName)) {
+					libraries.back() = index;
+					break;
+				}
+				++index;
+			}
+		}
+	}
+
+	BindingCandidates projectReferences;
+	// 改名或搬页后会失去编号匹配，仍要识别没有对应声明的原生解析失败注释。
+	std::unordered_set<std::string> unmatchedParseFailures;
+	if (originalBundle) {
+		for (const auto& page : originalBundle->nativeSourceSnapshots) {
+			for (const auto& method : page.methods) {
+				if (!method.nativeParseError.empty() && !method.expressionData.empty() && !projectIds.contains(method.id))
+					unmatchedParseFailures.insert(method.nativeParseError);
+				for (const auto& ref : method.bindings) {
+					auto library = ref.library;
+					if (library >= 0) {
+						if (static_cast<size_t>(library) >= libraries.size() || libraries[library] < 0) continue;
+						library = libraries[library];
+					}
+					projectReferences.Add(ref.name, {library, ref.id});
+				}
+			}
+		}
+	}
+
+	// 控件由窗口 XML 重新分配编号。按所属窗口、种类和名称恢复逻辑身份。
+	std::unordered_map<std::int32_t, std::int32_t> windowIds;
+	if (originalBundle) {
+		for (const auto& [id, owner] : originalBundle->nativeControlOwners) {
+			const auto found = originalBundle->nativeNames.find(id);
+			const auto form = originalBundle->nativeNames.find(owner);
+			if (found == originalBundle->nativeNames.end() || form == originalBundle->nativeNames.end()) continue;
+			for (const auto& current : model.forms) {
+				if (current.name != form->second) continue;
+				windowIds.emplace(owner, current.id);
+				for (const auto& element : current.elements) {
+					if (element.name == found->second && epl_system_id::GetType(element.id) == epl_system_id::GetType(id))
+						windowIds.emplace(id, element.id);
+				}
+			}
+		}
+	}
+
 	// 成员声明必须全部完成，方法才可引用排在后面的窗口或类。
 	for (size_t classIndex = 0; classIndex < parsedClasses.size(); ++classIndex) {
 		const auto& parsedClass = parsedClasses[classIndex];
@@ -11251,20 +11471,24 @@ bool BuildRestoreModel(
 		// 工程声明在此已固定，类级索引复用于全部方法；局部变量不跨方法泄漏。
 		NativeObjectMethodEncodeContext nativeObjectEncodeContext;
 		nativeObjectEncodeContext.typeResolver = &resolver;
+		nativeObjectEncodeContext.binding.projectReferences = &projectReferences;
 		nativeObjectEncodeContext.currentOwnerTypeId = targetClass.id;
 		for (const auto& ownerClass : model.classes) {
 			nativeObjectEncodeContext.baseTypes.emplace(ownerClass.id, ownerClass.baseClass);
+			for (auto id : ownerClass.functionIds) nativeObjectEncodeContext.binding.owners.emplace(id, ownerClass.name);
 		}
-		const auto addNativeObjectVariable = [&nativeObjectEncodeContext](const std::string& name, const std::int32_t id, const std::int32_t typeId) {
+		const auto addNativeObjectVariable = [&](const std::string& name, const std::int32_t id, const std::int32_t typeId, bool local = false) {
 			const std::string key = TypeResolver::NormalizeTypeName(name);
 			if (key.empty() || id == 0) {
 				return;
 			}
+			auto& candidates = local ? nativeObjectEncodeContext.locals : nativeObjectEncodeContext.variables;
+			candidates.Add(key, {-2, id, typeId, added(id, key, local)});
 			nativeObjectEncodeContext.variablesByName.insert_or_assign(
 				key,
 				NativeObjectVariableSymbol{ id, typeId });
 		};
-		const auto addNativeObjectMember = [&nativeObjectEncodeContext](
+		const auto addNativeObjectMember = [&](
 			const std::int32_t ownerTypeId,
 			const std::string& name,
 			const std::int32_t id,
@@ -11273,18 +11497,21 @@ bool BuildRestoreModel(
 			if (ownerTypeId == 0 || key.empty() || id == 0) {
 				return;
 			}
+			nativeObjectEncodeContext.members[ownerTypeId].Add(key, {-2, id, typeId, added(id, key)});
 			nativeObjectEncodeContext
 				.membersByOwnerType[ownerTypeId]
 				.insert_or_assign(
 					key,
 					NativeObjectMemberSymbol{ id, ownerTypeId, typeId });
 		};
-		const auto addNativeConstant = [&nativeObjectEncodeContext](const std::string& name, const std::int32_t id) {
+		const auto addNativeConstant = [&](const std::string& name, const std::int32_t id) {
 			const std::string key = TypeResolver::NormalizeTypeName(name);
 			if (key.empty() || id == 0) {
 				return;
 			}
-			nativeObjectEncodeContext.constantsByName.insert_or_assign(key, NativeConstantSymbol{ -2, id });
+			nativeObjectEncodeContext.constants.Add(key, {-2, id, 0, added(id, key)});
+			if (projectIds.contains(id)) nativeObjectEncodeContext.constantsByName.insert_or_assign(key, NativeConstantSymbol{ -2, id });
+			else nativeObjectEncodeContext.constantsByName.try_emplace(key, NativeConstantSymbol{ -2, id });
 		};
 		for (const auto& item : model.structs) {
 			for (const auto& member : item.members) {
@@ -11347,52 +11574,39 @@ bool BuildRestoreModel(
 		for (const auto& global : model.globals) {
 			addNativeObjectVariable(global.name, global.id, global.dataType);
 		}
+		const auto registerFunction = [&](const std::string& name, const NativeFunctionSymbol& symbol) {
+			auto [it, inserted] = nativeObjectEncodeContext.functionsByName.try_emplace(name, symbol);
+			if (inserted) return;
+			// 工程优先于模块，各自的子程序优先于 DLL 命令，最后才比较模块顺序。
+			const auto priority = [&](const NativeFunctionSymbol& item) {
+				const auto found = moduleOrder.find(item.methodId);
+				return std::tuple{!projectIds.contains(item.methodId), item.libraryId == -3,
+					found != moduleOrder.end() ? found->second : model.dependencies.size()};
+			};
+			if (priority(symbol) < priority(it->second)) it->second = symbol;
+		};
+		for (const auto& dep : model.dependencies)
+			if (dep.isSupportLibrary) nativeObjectEncodeContext.binding.libraryNames.push_back(dep.fileName);
 		for (const auto& dll : model.dlls) {
-			nativeObjectEncodeContext.functionsByName.insert_or_assign(
-				TypeResolver::NormalizeTypeName(dll.name), NativeFunctionSymbol{ -3, dll.id });
+			nativeObjectEncodeContext.functions.Add(TypeResolver::NormalizeTypeName(dll.name),
+				{-3, dll.id, dll.returnType, added(dll.id, dll.name)});
+			registerFunction(TypeResolver::NormalizeTypeName(dll.name), NativeFunctionSymbol{ -3, dll.id, dll.returnType });
 		}
 		for (const auto& classVariable : targetClass.vars) {
 			addNativeObjectVariable(classVariable.name, classVariable.id, classVariable.dataType);
 		}
-		for (size_t sourceClassIndex = 0; sourceClassIndex < parsedClasses.size(); ++sourceClassIndex) {
-			const BundleNativeSourceFileSnapshot* sourceSnapshot =
-				sourceClassIndex < nativeSourceSnapshotsByIndex.size()
-					? nativeSourceSnapshotsByIndex[sourceClassIndex]
-					: nullptr;
-			if (sourceSnapshot == nullptr || sourceSnapshot->classId == 0) {
-				continue;
-			}
-			for (size_t sourceMethodIndex = 0; sourceMethodIndex < sourceSnapshot->methods.size(); ++sourceMethodIndex) {
-				const auto& sourceMethodSnapshot = sourceSnapshot->methods[sourceMethodIndex];
-				if (sourceMethodSnapshot.id == 0) {
-					continue;
-				}
-				std::string sourceMethodName = sourceMethodSnapshot.name;
-				if (sourceMethodName.empty() &&
-					sourceClassIndex < parsedClasses.size() &&
-					sourceMethodIndex < parsedClasses[sourceClassIndex].methods.size()) {
-					sourceMethodName = parsedClasses[sourceClassIndex].methods[sourceMethodIndex].name;
-				}
-				const std::string sourceMethodKey = TypeResolver::NormalizeTypeName(sourceMethodName);
-				if (sourceMethodKey.empty()) {
-					continue;
-				}
-				const NativeFunctionSymbol sourceMethodSymbol{ -2, sourceMethodSnapshot.id };
-				if ((sourceSnapshot->classId & epl_system_id::kMaskType) != epl_system_id::kTypeClass) {
-					nativeObjectEncodeContext.functionsByName.insert_or_assign(sourceMethodKey, sourceMethodSymbol);
-				}
-				nativeObjectEncodeContext
-					.methodsByOwnerType[sourceSnapshot->classId]
-					.insert_or_assign(sourceMethodKey, sourceMethodSymbol);
-			}
-		}
+		// 只索引当前模型，已删除和已改名的方法不能再从旧快照注册。
 		for (const auto& existingMethod : model.methods) {
 			if (existingMethod.id == 0 || existingMethod.name.empty()) {
 				continue;
 			}
+			const auto key = TypeResolver::NormalizeTypeName(existingMethod.name);
+			const BindingTarget symbol{-2, existingMethod.id, existingMethod.returnType, added(existingMethod.id, key)};
+			if (existingMethod.ownerClass == targetClass.id ||
+				(existingMethod.ownerClass & epl_system_id::kMaskType) != epl_system_id::kTypeClass)
+				nativeObjectEncodeContext.functions.Add(key, symbol);
 			if ((existingMethod.ownerClass & epl_system_id::kMaskType) != epl_system_id::kTypeClass) {
-				nativeObjectEncodeContext.functionsByName.insert_or_assign(
-					TypeResolver::NormalizeTypeName(existingMethod.name),
+				registerFunction(key,
 					NativeFunctionSymbol{ -2, existingMethod.id, existingMethod.returnType });
 			}
 			if (existingMethod.ownerClass == 0) {
@@ -11414,6 +11628,7 @@ bool BuildRestoreModel(
 				if (sourceMethodKey.empty() || sourceMethodId == 0) {
 					continue;
 				}
+				nativeObjectEncodeContext.binding.owners.emplace(sourceMethodId, sourceClass.name);
 				NativeFunctionSymbol sourceMethodSymbol{ -2, sourceMethodId,
 					model.methods[preparedLocalMethods[sourceClassIndex][sourceMethodIndex].modelIndex].returnType };
 				const auto& sourceParams = sourceClass.methods[sourceMethodIndex].params;
@@ -11543,21 +11758,65 @@ bool BuildRestoreModel(
 				}
 				method.locals.push_back(std::move(local));
 			}
+			nativeObjectEncodeContext.locals = {};
+			// 原样返回和 EC 内部转换会保留原生字节。编辑重建时不能把失败占位注释当成方法体。
+			if (!allowNativeExecutableReuse && (identityNativeMethodSnapshot || !unmatchedParseFailures.empty())) {
+				constexpr std::string_view marker = "' native_parse_failed: ";
+				for (size_t i = 0; i < parsedMethod.bodyLines.size(); ++i) {
+					const auto& line = parsedMethod.bodyLines[i];
+					if (line.find(marker) == std::string::npos) continue;
+					const auto trimmed = TrimAsciiCopy(line);
+					if (!trimmed.starts_with(marker)) continue;
+					const auto reason = trimmed.substr(marker.size());
+					if (identityNativeMethodSnapshot) {
+						if (identityNativeMethodSnapshot->expressionData.empty()) break;
+						auto error = identityNativeMethodSnapshot->nativeParseError;
+						// 旧目录可能仍留着从头解析失败的注释，即使新版现在能从首行恢复原件。
+						if (error.empty() && ValidateNativeMethodBodyBytes(identityNativeMethodSnapshot->expressionData, &error))
+							break;
+						if (reason != error) continue;
+					}
+					else if (!unmatchedParseFailures.contains(reason)) continue;
+					if (outError) {
+						*outError = LocalTextToUtf8("native_parse_failed: file=" + parsedClass.sourcePath +
+							", line=" + std::to_string(parsedMethod.bodyStartLineIndex + i + 1) +
+							", method=" + parsedMethod.name + ", reason=" + reason +
+							"。删除这行注释表示确认不要原来的代码，也可以将这行注释改写成新代码。");
+					}
+					return false;
+				}
+			}
+			const auto effectiveBody = BuildEffectiveMethodBodyLinesForEncoding(parsedMethod.bodyLines);
+			nativeObjectEncodeContext.binding.SetLocation(parsedClass.sourcePath, parsedMethod.name,
+				parsedMethod.bodyStartLineIndex + effectiveBody.leadingTrimmed + 1);
+			nativeObjectEncodeContext.binding.Reset(identityNativeMethodSnapshot,
+				originalParsedMethod ? BuildEffectiveMethodBodyLinesForEncoding(originalParsedMethod->bodyLines).lines
+					: std::vector<std::string>{},
+				effectiveBody.lines, libraries, windowIds);
 			nativeObjectEncodeContext.referenceFunctions.clear();
 			nativeObjectEncodeContext.referenceConstants.clear();
 			nativeObjectEncodeContext.referenceMembers.clear();
 			nativeObjectEncodeContext.variablesByName = classVariables;
 			for (size_t paramIndex = 0; paramIndex < parsedMethod.params.size() && paramIndex < method.params.size(); ++paramIndex) {
-				addNativeObjectVariable(parsedMethod.params[paramIndex].name, method.params[paramIndex].id, method.params[paramIndex].dataType);
+				addNativeObjectVariable(parsedMethod.params[paramIndex].name, method.params[paramIndex].id, method.params[paramIndex].dataType, true);
 			}
 			for (size_t localIndex = 0; localIndex < parsedMethod.locals.size() && localIndex < method.locals.size(); ++localIndex) {
-				addNativeObjectVariable(parsedMethod.locals[localIndex].name, method.locals[localIndex].id, method.locals[localIndex].dataType);
+				addNativeObjectVariable(parsedMethod.locals[localIndex].name, method.locals[localIndex].id, method.locals[localIndex].dataType, true);
 			}
 			// 缺失声明的引用来自原生符号身份，而非按占位名称猜测 ID。
 			// 仅补充当前方法已存在的引用，不覆盖用户声明，不复用任何方法体字节。
 			if (identityNativeMethodSnapshot != nullptr) {
 				for (const auto& ref : identityNativeMethodSnapshot->identityReferences) {
 					const auto name = TypeResolver::NormalizeTypeName(ref.name);
+					auto library = ref.library;
+					if (library >= 0) {
+						if (static_cast<size_t>(library) >= libraries.size() || libraries[library] < 0) {
+							AddRuntimeWarning("native_reference_library_not_found: " +
+								LocalTextToUtf8(parsedClass.sourcePath + " " + parsedMethod.name + " " + ref.name));
+							continue;
+						}
+						library = libraries[library];
+					}
 					if (nativeObjectEncodeContext.variablesByName.contains(name) ||
 						nativeObjectEncodeContext.functionsByName.contains(name) ||
 						nativeObjectEncodeContext.constantsByName.contains(name)) {
@@ -11565,9 +11824,12 @@ bool BuildRestoreModel(
 						return false;
 					}
 					if (ref.kind == "variable") nativeObjectEncodeContext.variablesByName.emplace(name, NativeObjectVariableSymbol{ref.id, ref.type});
-					else if (ref.kind == "function") nativeObjectEncodeContext.referenceFunctions.emplace(name, NativeFunctionSymbol{ref.library, ref.id, ref.type});
-					else if (ref.kind == "member") nativeObjectEncodeContext.referenceMembers.emplace(name, NativeObjectMemberSymbol{ref.id, ref.ownerType, ref.type});
-					else if (ref.kind == "constant") nativeObjectEncodeContext.referenceConstants.emplace(name, NativeConstantSymbol{ref.library, ref.id});
+					else if (ref.kind == "function") nativeObjectEncodeContext.referenceFunctions.emplace(name, NativeFunctionSymbol{library, ref.id, ref.type});
+					else if (ref.kind == "member") {
+						const auto owner = library >= 0 ? ((library + 1) << 16) | (ref.ownerType & 0xffff) : ref.ownerType;
+						nativeObjectEncodeContext.referenceMembers.emplace(name, NativeObjectMemberSymbol{ref.id, owner, ref.type});
+					}
+					else if (ref.kind == "constant") nativeObjectEncodeContext.referenceConstants.emplace(name, NativeConstantSymbol{library, ref.id});
 					else { if (outError) *outError = "native_reference_kind_invalid:" + ref.kind; return false; }
 				}
 				for (const auto& reference : identityNativeMethodSnapshot->unresolvedVariables) {
@@ -11662,8 +11924,32 @@ bool BuildRestoreModel(
 					return false;
 				}
 			}
+			if (originalBundle && identityNativeMethodSnapshot && !originalBundle->nativePlaceholderNames.empty()) {
+				const auto& ids = identityNativeMethodSnapshot->localIds;
+				for (auto& local : method.locals) {
+					const auto old = originalBundle->nativePlaceholderNames.find(local.id);
+					if (old != originalBundle->nativePlaceholderNames.end() && old->second == local.name &&
+						std::find(ids.begin(), ids.end(), local.id) != ids.end() && !HasUnexaminedReference(method, local.name))
+						local.name.clear();
+				}
+			}
 			targetClass.functionIds.push_back(method.id);
 			model.methods[preparedMethod.modelIndex] = std::move(method);
+		}
+	}
+
+	// 子程序也可被后面的页引用，全部编码完成后才能还原空名。
+	if (originalBundle && !originalBundle->nativePlaceholderNames.empty()) {
+		for (const auto& page : preparedLocalMethods) {
+			for (const auto& prepared : page) {
+				if (!prepared.identityMatch.snapshot) continue;
+				auto& method = model.methods[prepared.modelIndex];
+				const auto old = originalBundle->nativePlaceholderNames.find(method.id);
+				if (old != originalBundle->nativePlaceholderNames.end() && old->second == method.name &&
+					std::none_of(model.methods.begin(), model.methods.end(),
+						[&](const auto& caller) { return HasUnexaminedReference(caller, method.name); }))
+					method.name.clear();
+			}
 		}
 	}
 
@@ -12712,23 +12998,24 @@ std::vector<std::uint8_t> BuildEcDependenciesSection(const RestoreDocumentModel&
 		std::int32_t fileSize = 0;
 		const DependencyModulePathSelection persistedModulePath = SelectPersistedDependencyModulePath(*dependency);
 		const std::string statsPath = persistedModulePath.pathText;
-		if (!statsPath.empty()) {
-			std::error_code ec;
+		// 没有找到任何文件时只能保留原记录，不能把原大小、时间覆盖为零。
+		if (dependency->originalFileStamp && (dependency->keepOriginalModulePath ||
+			(!persistedModulePath.pathIsUtf8 && statsPath == dependency->path))) {
+			fileSize = dependency->originalFileStamp->size;
+			fileTime = dependency->originalFileStamp->time;
+		}
+		else if (!statsPath.empty()) {
 			const std::filesystem::path path =
 				persistedModulePath.pathIsUtf8
 					? Utf8PathToPath(statsPath)
 					: std::filesystem::path(statsPath);
-			if (std::filesystem::exists(path, ec)) {
-				fileSize = static_cast<std::int32_t>(std::filesystem::file_size(path, ec));
-				if (!ec) {
-					const auto writeTime = std::filesystem::last_write_time(path, ec);
-					if (!ec) {
-						const auto systemNow = std::chrono::system_clock::now();
-						const auto fileNow = decltype(writeTime)::clock::now();
-						const auto systemTime = systemNow + (writeTime - fileNow);
-						fileTime = std::chrono::duration_cast<std::chrono::nanoseconds>(systemTime.time_since_epoch()).count() / 100 + 116444736000000000LL;
-					}
-				}
+			WIN32_FILE_ATTRIBUTE_DATA attributes{};
+			if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes) &&
+				(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+				fileSize = static_cast<std::int32_t>(attributes.nFileSizeLow);
+				fileTime = static_cast<std::int64_t>(
+					(static_cast<std::uint64_t>(attributes.ftLastWriteTime.dwHighDateTime) << 32) |
+					attributes.ftLastWriteTime.dwLowDateTime);
 			}
 		}
 		writer.WriteI32(fileSize);
@@ -13377,6 +13664,38 @@ bool SerializeToModuleBytes(
 }
 
 }  // namespace
+
+void MethodReferenceBinding::Warn(const std::string& name, std::string_view kind,
+	const BindingCandidates::List& candidates) const
+{
+	const auto describe = [&](const BindingTarget& target) {
+		std::string text;
+		if (target.library >= 0) {
+			const auto index = static_cast<size_t>(target.library);
+			text = "支持库 " + (index < libraryNames.size() ? libraryNames[index] : std::to_string(index)) +
+				(kind == "function" ? " 的命令 " : kind == "constant" ? " 的常量 " : " 的成员 ") + name;
+		}
+		else if (target.library == -3) text = "DLL 命令 " + name;
+		else if (kind == "function") {
+			text = "子程序 " + name;
+			if (auto owner = owners.find(target.id); owner != owners.end()) text += "（" + owner->second + "）";
+		}
+		else if (kind == "variable") {
+			const auto type = epl_system_id::GetType(target.id);
+			text = (type == epl_system_id::kTypeLocal ? "局部变量或参数 " :
+				type == epl_system_id::kTypeClassMember ? "程序集变量 " : "全局变量或窗口对象 ") + name;
+		}
+		else text = (kind == "member" ? "成员 " : "常量 ") + name;
+		return text + " #" + std::to_string(target.id);
+	};
+	auto message = "ambiguous_symbol: " + m_source + ":" + std::to_string(m_firstLine + m_line) +
+		" 子程序 " + m_method + "，名称 " + name + "，选中 " + describe(candidates.front()) + "，其它候选 ";
+	for (size_t i = 1; i < candidates.size(); ++i) {
+		if (i > 1) message += "、";
+		message += describe(candidates[i]);
+	}
+	if (m_reported.insert(message).second) AddRuntimeWarning(LocalTextToUtf8(message));
+}
 
 bool Restorer::ParseText(const std::string& inputPath, Document& outDocument, std::string* outError) const
 {

@@ -4,6 +4,7 @@
     [ValidateSet('All', 'Dependency', 'Update')][string]$Case = 'All',
     [string]$OutputRoot = "$PSScriptRoot/../temp/issue9-$([guid]::NewGuid().ToString('N'))"
 )
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $PackagerPath = [IO.Path]::GetFullPath($PackagerPath)
@@ -12,11 +13,11 @@ if (Test-Path -LiteralPath $OutputRoot) { throw "Output already exists: $OutputR
 [IO.Directory]::CreateDirectory($OutputRoot) | Out-Null
 $template = "$PSScriptRoot/../eproj/e-console-exe-new-proj.e"
 
-function Invoke-Tool([string[]]$Arguments, [string]$ExpectedError = '') {
+function Invoke-Tool([string[]]$Arguments, [string]$ExpectedWarning = '') {
     $tool = if ($Arguments[0] -eq 'unpack') { $DecoderPath } else { $PackagerPath }
     $output = & $tool @Arguments 2>&1 | Out-String
-    if ($ExpectedError) {
-        if ($LASTEXITCODE -eq 0 -or -not $output.Contains($ExpectedError)) { throw "Expected $ExpectedError`: $output" }
+    if ($ExpectedWarning) {
+        if ($LASTEXITCODE -ne 0 -or -not $output.Contains("source_preserved_unexamined") -or -not $output.Contains($ExpectedWarning)) { throw "Expected $ExpectedWarning`: $output" }
     } elseif ($LASTEXITCODE -ne 0) { throw $output }
 }
 function Write-Text([string]$Path, [string]$Text) {
@@ -58,7 +59,13 @@ if ($Case -in @('All', 'Dependency')) {
     Assert-Source $packed '公开取值 ()' 'dependency-decoded'
     Write-Text "$workspace/src/程序集1.txt" ($source.Replace('公开取值', '私有取值'))
     Invoke-Tool @('pack', $workspace, "$OutputRoot/private.e") 'function_not_found'
-    Write-Host 'PASS public functions in ordinary dependency assemblies; private functions rejected'
+    Assert-Source "$OutputRoot/private.e" '私有取值 ()' 'private-decoded'
+    $map = Get-Content -Raw -Encoding UTF8 "$OutputRoot/private-decoded/project/.native_source_map.json" | ConvertFrom-Json
+    $data = [Convert]::FromBase64String($map[0].methods[0].expressionData)
+    if ([BitConverter]::ToInt16($data, 5) -ne -1 -or [BitConverter]::ToInt16($data, 7) -ne 0x40) {
+        throw "私有方法不能作为公开方法绑定"
+    }
+    Write-Host 'PASS 普通程序集公开方法可调用，私有方法保留为未检查文本'
 }
 
 if ($Case -in @('All', 'Update')) {
@@ -104,6 +111,6 @@ if ($Case -in @('All', 'Update')) {
     Write-Text $sourcePath ([IO.File]::ReadAllText($sourcePath).Replace('返回 (0)', '返回 (不存在的函数 ())'))
     Invoke-Tool @('update', $workspace)
     Invoke-Tool @('pack', $workspace, "$OutputRoot/invalid.e") 'function_not_found'
-    Write-Host 'PASS missing digest cannot bless stale bytes; invalid edited code fails after update'
+    Write-Host 'PASS 快照摘要丢失时仍重新编码，更新后未解析代码仍有提示'
 }
 Write-Host "Artifacts: $OutputRoot"

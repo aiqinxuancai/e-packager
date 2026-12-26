@@ -67,12 +67,12 @@ void PrintVersion()
 int PrintStringResult(const char* label, int result, const char* text)
 {
 	if (result >= 0) {
-		std::cout << label << ": " << text << std::endl;
+		std::cout << label << ": " << NormalizeDiagnosticUtf8(text) << std::endl;
 		return EXIT_SUCCESS;
 	}
 
 	if (text != nullptr && text[0] != '\0') {
-		std::cerr << label << " failed: " << text << std::endl;
+		std::cerr << label << " failed: " << NormalizeDiagnosticUtf8(text) << std::endl;
 	}
 	else if (result == -2) {
 		std::cerr << label << " failed: buffer too small" << std::endl;
@@ -504,8 +504,8 @@ DependencyModuleExportResult ExportDependencyModules(
 		std::filesystem::path resolvedPath;
 		if (!ResolveDependencyModulePath(sourcePath, dependency.path, resolvedPath)) {
 			e2txt::AddRuntimeWarning(
-				Utf8Literal(u8"未找到易模块依赖：") + dependency.name +
-				" path=" + dependency.path);
+				Utf8Literal(u8"未找到易模块依赖：") + NormalizeDiagnosticUtf8(dependency.name) +
+				" path=" + NormalizeDiagnosticUtf8(dependency.path));
 			continue;
 		}
 
@@ -1639,23 +1639,6 @@ struct ParsedCompileDiagnostic {
 	std::string rawOutput;
 };
 
-std::string NormalizeDiagnosticUtf8(const std::string& value)
-{
-	if (value.empty()) return {};
-	const int utf8Length = MultiByteToWideChar(
-		CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
-	if (utf8Length > 0) return value;
-	const int localLength = MultiByteToWideChar(
-		CP_ACP, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
-	if (localLength <= 0) return value;
-	std::wstring wide(static_cast<std::size_t>(localLength), L'\0');
-	if (MultiByteToWideChar(
-		CP_ACP, 0, value.data(), static_cast<int>(value.size()), wide.data(), localLength) <= 0) {
-		return value;
-	}
-	return WideToUtf8Text(wide);
-}
-
 bool TryParseSourceLocation(
 	const std::string& value,
 	std::string& outFile,
@@ -1867,7 +1850,7 @@ ecompiler::TargetArchitecture HostCompileArchitecture()
 bool AskToDownloadDependency(const std::string& dependency, const ecompiler::TargetArchitecture architecture)
 {
 	const char* architectureName = architecture == ecompiler::TargetArchitecture::X64 ? "x64" : "x86";
-	std::cerr << Utf8Literal(u8"缺少直接编译依赖：") << dependency
+	std::cerr << Utf8Literal(u8"缺少直接编译依赖：") << NormalizeDiagnosticUtf8(dependency)
 		<< " (" << architectureName << ")\n"
 		<< Utf8Literal(u8"是否自动下载并重试？ [y/N] ") << std::flush;
 	std::string answer;
@@ -2948,7 +2931,7 @@ int MainImpl(int argc, char* argv[])
 	std::string directoryError;
 	if (!e_language_environment::ConfigureCommandLine(argc, argv, commandArguments, directoryError)) {
 		runtime_logger::Write(runtime_logger::Level::Error, directoryError);
-		std::cerr << directoryError << std::endl;
+		std::cerr << NormalizeDiagnosticUtf8(directoryError) << std::endl;
 		return EXIT_FAILURE;
 	}
 	argc = static_cast<int>(commandArguments.size()) - 1;
@@ -2975,7 +2958,7 @@ int MainImpl(int argc, char* argv[])
 			"command_end: exit_code=" + std::to_string(result));
 	}
 	for (const auto& warning : e2txt::ConsumeRuntimeWarnings()) {
-		std::cerr << Utf8Literal(u8"提示: ") << warning << std::endl;
+		std::cerr << Utf8Literal(u8"提示: ") << NormalizeDiagnosticUtf8(warning) << std::endl;
 	}
 
 	// 主命令执行完毕后，检查是否有可用的新版本。
@@ -2983,7 +2966,7 @@ int MainImpl(int argc, char* argv[])
 		if (updateFuture.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready) {
 			const std::string latest = updateFuture.get();
 			if (!latest.empty() && update_check::IsNewer(latest, APP_VERSION)) {
-				std::cerr << Utf8Literal(u8"提示: 新版本可用 ") << latest
+				std::cerr << Utf8Literal(u8"提示: 新版本可用 ") << NormalizeDiagnosticUtf8(latest)
 					<< " -> https://github.com/aiqinxuancai/e-packager/releases/latest"
 					<< std::endl;
 			}
@@ -3000,7 +2983,7 @@ int main(int argc, char* argv[])
 	}
 	catch (const std::exception& ex) {
 		runtime_logger::Write(runtime_logger::Level::Error, std::string("fatal: ") + ex.what());
-		std::cerr << "fatal: " << ex.what() << std::endl;
+		std::cerr << "fatal: " << NormalizeDiagnosticUtf8(ex.what()) << std::endl;
 		return EXIT_FAILURE;
 	}
 	catch (...) {

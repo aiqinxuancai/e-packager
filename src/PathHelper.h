@@ -13,6 +13,9 @@ std::string GetBasePath();
 std::vector<std::filesystem::path> GetRegisteredEplOpenCommandExecutablePaths();
 // 获取注册表中易语言打开命令对应的安装目录。
 std::vector<std::filesystem::path> GetRegisteredEplOpenCommandBaseDirs();
+// IDE 识别记录路径、工程目录和安装目录 ecom；$ 引用优先使用 ecom。
+std::vector<std::filesystem::path> BuildIdeModuleLookupCandidates(
+    const std::filesystem::path& sourcePath, const std::string& modulePathText);
 // 构建易模块依赖文件的候选查找路径列表。
 std::vector<std::filesystem::path> BuildModuleFileLookupCandidates(
 	const std::filesystem::path& sourcePath,
@@ -46,3 +49,5 @@ std::string WideToUtf8Text(const std::wstring& text);
 std::string PathToUtf8(const std::filesystem::path& path);
 // 将 UTF-8 字面量转换为 std::string。
 std::string Utf8Literal(std::u8string_view text);
+// 输出诊断前验证 UTF-8，旧接口传入的本地代码页文本只转换一次。
+std::string NormalizeDiagnosticUtf8(const std::string& value);

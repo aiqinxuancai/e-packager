@@ -20,7 +20,7 @@ def read_json(path):
 
 def run(tool, *args, succeeds=True):
     result = subprocess.run([str(tool), *map(str, args)], capture_output=True)
-    output = (result.stdout + result.stderr).decode('mbcs', errors='replace')
+    output = (result.stdout + result.stderr).decode('utf-8')
     if succeeds:
         assert result.returncode == 0, output
     return result, output
@@ -102,7 +102,16 @@ def check_dependency(tool, template, root):
         output = root / f'{name}.e'
         result, diagnostic = run(tool, 'pack', workspace, output, succeeds=False)
         if name != '公开取值':
-            assert result.returncode != 0 and 'function_not_found' in diagnostic, diagnostic
+            # 可编辑回包原样保存未解析语句；私有方法绝不能成为已绑定的公开调用。
+            assert result.returncode == 0 and 'source_preserved_unexamined' in diagnostic, diagnostic
+            assert f'function_not_found: {name}' in diagnostic, diagnostic
+            decoded = root / (name + '-decoded')
+            unpack(tool, output, decoded)
+            methods = read_json(decoded / 'project/.native_source_map.json')
+            method = next(m for page in methods for m in page['methods'] if m['name'] == '_启动子程序')
+            data = base64.b64decode(method['expressionData'])
+            assert struct.unpack_from('<ihh', data, 1) == (0, -1, 0x40)
+            assert not base64.b64decode(method['methodReference']) and name in source_text(decoded)
             continue
         assert result.returncode == 0, diagnostic
         decoded = root / 'decoded'

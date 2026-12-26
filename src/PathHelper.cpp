@@ -345,10 +345,31 @@ std::vector<std::filesystem::path> GetRegisteredEplOpenCommandBaseDirs() {
     return baseDirs;
 }
 
-std::vector<std::filesystem::path> BuildModuleFileLookupCandidates(
+std::vector<std::filesystem::path> BuildIdeModuleLookupCandidates(
     const std::filesystem::path& sourcePath,
     const std::string& modulePathText) {
     std::vector<std::filesystem::path> candidates;
+    const auto file = NormalizeModuleLookupFilePath(modulePathText);
+    const auto project = NormalizeLookupSourceDir(sourcePath);
+    const auto installation = e_language_environment::GetInstallationDirectory();
+    const auto text = TrimAsciiWhitespaceCopy(modulePathText);
+    if (text.empty() || file.empty()) return candidates;
+    const bool shorthand = text.starts_with("$") || text.starts_with("\"$");
+    if (!shorthand) {
+        if (file.is_absolute()) PushUniquePath(candidates, file);
+        else if (!project.empty()) PushUniquePath(candidates, project / file);
+    }
+    // 失效绝对路径按文件名回查；保留工程内同名副本的既有优先级。
+    if (!shorthand && !project.empty()) PushUniquePath(candidates, project / file.filename());
+    if (!installation.empty()) PushUniquePath(candidates, installation / L"ecom" / file.filename());
+    if (shorthand && !project.empty()) PushUniquePath(candidates, project / file.filename());
+    return candidates;
+}
+
+std::vector<std::filesystem::path> BuildModuleFileLookupCandidates(
+    const std::filesystem::path& sourcePath,
+    const std::string& modulePathText) {
+    auto candidates = BuildIdeModuleLookupCandidates(sourcePath, modulePathText);
     const std::filesystem::path filePath = NormalizeModuleLookupFilePath(modulePathText);
     if (filePath.empty()) {
         return candidates;
@@ -481,3 +502,19 @@ std::string GetLinkerCommandKrnlnFileName(const std::string& s) {
     return foundPath;
 }
 
+std::string NormalizeDiagnosticUtf8(const std::string& value)
+{
+	if (value.empty()) return {};
+	const int utf8Length = MultiByteToWideChar(
+		CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
+	if (utf8Length > 0) return value;
+	const int localLength = MultiByteToWideChar(
+		CP_ACP, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
+	if (localLength <= 0) return "[invalid diagnostic encoding]";
+	std::wstring wide(static_cast<std::size_t>(localLength), L'\0');
+	if (MultiByteToWideChar(
+		CP_ACP, 0, value.data(), static_cast<int>(value.size()), wide.data(), localLength) <= 0) {
+		return "[invalid diagnostic encoding]";
+	}
+	return WideToUtf8Text(wide);
+}

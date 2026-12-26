@@ -5,6 +5,7 @@ param(
 	[string]$TemplatePath = ""
 )
 
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
 
@@ -95,9 +96,31 @@ try {
 
 	Invoke-Packager -Executable $Win32PackagerPath -Arguments @("unpack", $win32Output, (Join-Path $tempRoot "win32-roundtrip"), "--main-only") | Out-Null
 	Invoke-Packager -Executable $X64PackagerPath -Arguments @("unpack", $x64Output, (Join-Path $tempRoot "x64-roundtrip"), "--main-only") | Out-Null
-	$decoded = [IO.File]::ReadAllText((Join-Path $tempRoot "win32-roundtrip\src\程序集1.txt"), [Text.Encoding]::UTF8)
-	if (-not $decoded.Contains('krnln::打开文件 (“sample.txt”, , )') -or -not $decoded.Contains('打开文件 (“sample.txt”)')) {
-		throw '同名 DLL 与支持库命令的调用身份未保留'
+	# IDE 显示文本省略库限定符。直接检查原生调用头，修改源码后再查一次。
+	foreach ($arch in @("win32", "x64")) {
+		$workspace = Join-Path $tempRoot "$arch-roundtrip"
+		$exe = if ($arch -eq "win32") { $Win32PackagerPath } else { $X64PackagerPath }
+		foreach ($round in 1, 2) {
+			$map = Get-Content -Raw -Encoding UTF8 "$workspace/project/.native_source_map.json" | ConvertFrom-Json
+			$method = $map[0].methods[0]
+			$bytes = [Convert]::FromBase64String($method.expressionData)
+			$lines = [Convert]::FromBase64String($method.lineOffset)
+			$support = [BitConverter]::ToInt32($lines, 8) + 25
+			$dll = [BitConverter]::ToInt32($lines, 12)
+			if ($bytes[$support] -ne 0x21 -or [BitConverter]::ToInt32($bytes, $support + 1) -ne 156 -or
+				[BitConverter]::ToInt16($bytes, $support + 5) -ne 0 -or
+				[BitConverter]::ToInt16($bytes, $dll + 5) -ne -3) {
+				throw "同名 DLL 与支持库命令的调用身份未保留 ($arch/$round)"
+			}
+			if ($round -eq 1) {
+				$page = Join-Path $workspace 'src/程序集1.txt'
+				Write-Utf8BomFile $page ([IO.File]::ReadAllText($page) + "`n' 触发语义重建`n")
+				$packed = Join-Path $tempRoot "$arch-edited.e"
+				Invoke-Packager $exe @("pack", $workspace, $packed) | Out-Null
+				$workspace = Join-Path $tempRoot "$arch-edited"
+				Invoke-Packager $Win32PackagerPath @("unpack", $packed, $workspace, "--main-only") | Out-Null
+			}
+		}
 	}
 	Write-Host "PASS support command resolution parity SHA256=$win32Hash"
 }

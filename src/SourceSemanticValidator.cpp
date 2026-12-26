@@ -1,4 +1,5 @@
-﻿#include "ConditionalDeclarations.h"
+﻿#include "SourceTextCodec.h"
+#include "ConditionalDeclarations.h"
 #include "SourceSemanticValidator.h"
 
 #include "SourceExpressionParser.h"
@@ -85,6 +86,7 @@ struct TypeSymbol {
 struct MethodSymbol {
 	Callable callable;
 	std::unordered_map<std::string, Symbol> symbols;
+	const BundleNativeMethodSnapshot* nativeIdentity = nullptr;
 	std::size_t headerLine = 0;
 	std::size_t firstBodyLine = 0;
 	std::size_t lastBodyLine = 0;
@@ -105,9 +107,10 @@ struct ProgramSource {
 };
 
 struct SemanticModel {
+	std::unordered_map<std::int32_t, std::string> displayNames;
 	std::unordered_map<std::string, Symbol> globals;
 	std::unordered_map<std::string, Symbol> formObjects;
-	std::unordered_map<std::string, TypeSymbol> types;
+	std::unordered_map<std::string, TypeSymbol> types, staticAssemblies;
 	std::unordered_map<std::string, std::vector<Callable>> functions;
 	std::unordered_map<std::string, std::vector<Callable>> memberFunctions;
 	std::unordered_map<std::string, TypeInfo> constants;
@@ -479,7 +482,7 @@ std::string CallNameFromNode(const SourceExpressionNode& node)
 	return {};
 }
 
-void CollectGlobalPage(const std::string& text, SemanticModel& model, SourcePreflightReport& report)
+void CollectGlobalPage(const std::string& text, SemanticModel& model, const bool publicOnly = false)
 {
 	for (const std::string& original : SplitLines(text)) {
 		const std::string line = Trim(StripComment(original));
@@ -487,11 +490,10 @@ void CollectGlobalPage(const std::string& text, SemanticModel& model, SourcePref
 		if (!MatchDirective(line, "全局变量", &rest)) continue;
 		const ParsedDeclaration declaration = SplitFields(rest);
 		const std::string name = Field(declaration, 0);
-		if (name.empty()) continue;
+		if (name.empty() || (publicOnly && Field(declaration, 2) != "公开")) continue;
 		const TypeInfo type = ParseDeclaredType(Field(declaration, 1), IsArrayField(declaration), ParseArrayRank(declaration));
 		model.globals.emplace(name, Symbol { .type = type });
 	}
-	(void)report;
 }
 
 void CollectStructPage(const std::string& text, SemanticModel& model)
@@ -536,6 +538,7 @@ void CollectDllPage(const std::string& text, SemanticModel& model)
 			current = &model.functions[name].back();
 			continue;
 		}
+		if (!line.empty() && !MatchDirective(line, "参数")) current = nullptr;
 		if (current != nullptr && MatchDirective(line, "参数", &rest)) {
 			const ParsedDeclaration declaration = SplitFields(rest);
 			Parameter parameter;
@@ -585,11 +588,13 @@ void CollectConstantPage(const std::string& text, SemanticModel& model)
 	}
 }
 
-void CollectProgramSource(const BundleSourceFile& file, SemanticModel& model)
+void CollectProgramSource(const BundleSourceFile& file, SemanticModel& model,
+	const BundleNativeSourceFileSnapshot* nativeIdentity = nullptr)
 {
 	ProgramSource program;
 	program.path = file.relativePath.empty() ? file.logicalName : file.relativePath;
 	program.lines = SplitLines(file.content);
+	source_text::NormalizeFlowForValidation(program.lines);
 	MethodSymbol* current = nullptr;
 	for (std::size_t index = 0; index < program.lines.size(); ++index) {
 		const std::size_t lineNumber = index + 1;
@@ -618,6 +623,16 @@ void CollectProgramSource(const BundleSourceFile& file, SemanticModel& model)
 			current->firstBodyLine = lineNumber + 1;
 			current->callable.name = Field(declaration, 0);
 			current->callable.returnType = ParseType(Field(declaration, 1));
+			if (nativeIdentity != nullptr) {
+				for (const auto& nativeMethod : nativeIdentity->methods) {
+					if (nativeMethod.name != current->callable.name) continue;
+					if (current->nativeIdentity != nullptr) {
+						current->nativeIdentity = nullptr;
+						break;
+					}
+					current->nativeIdentity = &nativeMethod;
+				}
+			}
 			continue;
 		}
 		if (current == nullptr) continue;
@@ -643,11 +658,14 @@ void CollectProgramSource(const BundleSourceFile& file, SemanticModel& model)
 		}
 	}
 	if (current != nullptr) current->lastBodyLine = program.lines.size();
-	if (!program.assemblyName.empty() && !program.baseType.empty()) {
-		TypeSymbol& classType = model.types[program.assemblyName];
+	// 普通程序集也可以作为静态调用的限定名，成员仍只属于类。
+	if (!program.assemblyName.empty()) {
+		auto& owners = program.baseType.empty() ? model.staticAssemblies : model.types;
+		TypeSymbol& classType = owners[program.assemblyName];
 		classType.type = TypeInfo { .name = program.assemblyName };
 		classType.baseType = program.baseType;
-		for (const auto& [name, symbol] : program.classSymbols) classType.members.emplace(name, symbol);
+		if (!program.baseType.empty())
+			for (const auto& [name, symbol] : program.classSymbols) classType.members.emplace(name, symbol);
 		for (const MethodSymbol& method : program.methods) {
 			if (!method.callable.name.empty()) classType.methods[method.callable.name].push_back(method.callable);
 		}
@@ -787,6 +805,10 @@ void CollectFormSymbols(
 		program.formSymbolsComplete = true;
 		TypeSymbol& classType = model.types[program.assemblyName];
 		classType.baseType = root.name;
+		// 窗口程序集的源码可省略基类，其方法也能通过窗口对象调用。
+		if (program.baseType.empty())
+			for (const auto& method : program.methods)
+				classType.methods[method.callable.name].push_back(method.callable);
 		for (const auto& [name, symbol] : program.classSymbols) classType.members.emplace(name, symbol);
 		for (const auto& [name, symbol] : program.formSymbols) classType.members.emplace(name, symbol);
 	}
@@ -880,18 +902,36 @@ void ParseElibText(const std::string& text, SemanticModel& model)
 
 void ParseEcomHeader(const std::string& text, SemanticModel& model)
 {
+	CollectGlobalPage(text, model, true);
+	CollectDllPage(text, model);
+	CollectStructPage(text, model);
+	const auto lines = SplitLines(text);
+	// 原生头文件可能省略私有基类的 <对象>，先收集继承关系，再区分普通程序集。
+	std::unordered_set<std::string> baseTypes;
+	for (const auto& original : lines) {
+		std::string rest;
+		if (MatchDirective(Trim(StripComment(original)), "程序集", &rest))
+			baseTypes.insert(Field(SplitFields(rest), 1));
+	}
 	std::string currentType;
 	Callable* current = nullptr;
-	for (const std::string& original : SplitLines(text)) {
+	for (const std::string& original : lines) {
 		const std::string line = Trim(StripComment(original));
 		std::string rest;
 		if (MatchDirective(line, "程序集", &rest)) {
 			const ParsedDeclaration declaration = SplitFields(rest);
+			// 文本模块的普通程序集没有类标记。原生公开类即使省略 <对象> 仍有公开字段。
 			currentType = Field(declaration, 0);
+			if (Field(declaration, 1).empty() && Field(declaration, 2).empty() && !baseTypes.contains(currentType))
+				currentType.clear();
 			if (!currentType.empty()) {
 				model.types[currentType].type = TypeInfo { .name = currentType };
 				model.types[currentType].baseType = Field(declaration, 1);
 			}
+			current = nullptr;
+			continue;
+		}
+		if (MatchDirective(line, "DLL命令", &rest)) {
 			current = nullptr;
 			continue;
 		}
@@ -967,6 +1007,10 @@ void CollectDependencies(const ProjectBundle& bundle, SemanticModel& model)
 	for (const Dependency& dependency : bundle.dependencies) {
 		if (dependency.localWorkspace.empty()) {
 			model.externalMetadataComplete = false;
+			if (dependency.kind == DependencyKind::ECom) {
+				std::string header;
+				if (ReadDependencyPublicHeader(bundle.sourcePath, dependency, header)) ParseEcomHeader(header, model);
+			}
 			continue;
 		}
 		const std::filesystem::path workspace = Utf8PathToPath(dependency.localWorkspace);
@@ -1005,7 +1049,11 @@ void CollectDependencies(const ProjectBundle& bundle, SemanticModel& model)
 			std::string text;
 			if (!std::filesystem::is_regular_file(header, ec) || !ReadUtf8FileAsLocal(header, text)) {
 				model.externalMetadataComplete = false;
-				continue;
+				if (!ReadDependencyPublicHeader(bundle.sourcePath, dependency, text)) continue;
+			}
+			else {
+				std::string resources;
+				if (ReadDependencyPublicHeader(bundle.sourcePath, dependency, resources, true)) text += resources;
 			}
 			ParseEcomHeader(text, model);
 		}
@@ -1021,6 +1069,24 @@ const Symbol* FindSymbol(const std::string& name, const EvaluationContext& conte
 	if (const auto it = context.program.formSymbols.find(name); it != context.program.formSymbols.end()) return &it->second;
 	if (const auto it = context.model.formObjects.find(name); it != context.model.formObjects.end()) return &it->second;
 	return nullptr;
+}
+
+const BundleNativeReference* FindNativeReference(
+	const EvaluationContext& context, const std::string& name, const std::string_view kind)
+{
+	if (context.method.nativeIdentity == nullptr) return nullptr;
+	const auto& references = context.method.nativeIdentity->identityReferences;
+	const auto found = std::find_if(references.begin(), references.end(), [&](const auto& reference) {
+		return reference.kind == kind && reference.name == name;
+	});
+	return found == references.end() ? nullptr : &*found;
+}
+
+// 失效编号仍可编码，但 IDE 读取时按显示名称重新查找当前声明。
+std::string NativeDisplayName(const EvaluationContext& context, const BundleNativeReference& reference)
+{
+	const auto found = context.model.displayNames.find(reference.id);
+	return found == context.model.displayNames.end() ? std::string{} : found->second;
 }
 
 const MethodSymbol* FindCurrentMethod(const std::string& name, const SemanticModel& model, const ProgramSource& program)
@@ -1056,9 +1122,15 @@ const TypeSymbol* FindMemberOwner(const std::string& typeName, const std::string
 std::vector<const Callable*> FindCallableCandidates(
 	const std::string& name,
 	const EvaluationContext& context,
-	const std::string& ownerType)
+	const std::string& ownerType, bool staticAssembly = false)
 {
 	std::vector<const Callable*> result;
+	if (staticAssembly) {
+		const auto& methods = context.model.staticAssemblies.at(ownerType).methods;
+		if (const auto it = methods.find(name); it != methods.end())
+			for (const auto& callable : it->second) result.push_back(&callable);
+		return result;
+	}
 	if (!ownerType.empty()) {
 		if (const auto* owner = FindMemberOwner(ownerType, name, context.model, true)) {
 			for (const Callable& callable : owner->methods.at(name)) result.push_back(&callable);
@@ -1169,6 +1241,7 @@ EvaluatedExpression EvaluateCall(
 	const SourceExpressionNode& callee = *node.children.front();
 	std::string name;
 	std::string ownerType;
+	bool staticAssembly = false;
 	std::string receiverName;
 	if (callee.kind == SourceExpressionKind::Name) {
 		name = callee.text;
@@ -1179,8 +1252,10 @@ EvaluatedExpression EvaluateCall(
 		// 先按类型名查找，避免把类名当作未声明变量。
 		if (callee.children.front()->kind == SourceExpressionKind::Name &&
 			FindSymbol(callee.children.front()->text, context) == nullptr &&
-			context.model.types.contains(callee.children.front()->text)) {
+			(context.model.types.contains(callee.children.front()->text) ||
+			 context.model.staticAssemblies.contains(callee.children.front()->text))) {
 			ownerType = callee.children.front()->text;
+			staticAssembly = context.model.staticAssemblies.contains(ownerType);
 			receiverName = ownerType;
 		}
 		else {
@@ -1194,13 +1269,30 @@ EvaluatedExpression EvaluateCall(
 	else {
 		return { ResolveState::Invalid, {}, false, {} };
 	}
-	const auto candidates = FindCallableCandidates(name, context, ownerType);
+	const auto candidates = FindCallableCandidates(name, context, ownerType, staticAssembly);
 	if (candidates.empty()) {
+		// 复用编码器已恢复的原生方法身份。参数仍按当前源码独立验证。
+		if (const auto* ref = FindNativeReference(context, name, "function")) {
+			const auto display = NativeDisplayName(context, *ref);
+			if (ref->library < 0 && !display.empty() &&
+				FindCallableCandidates(display, context, ownerType, staticAssembly).empty()) {
+				AddSemanticError(report, context.path, context.line, ownerType.empty() ? "call_not_found" : "member_not_found",
+					"command is not declared: " + LocalTextToUtf8(display));
+			}
+			bool validArguments = true;
+			for (size_t index = 1; index < node.children.size(); ++index) {
+				if (EvaluateExpression(*node.children[index], context, report).state == ResolveState::Invalid)
+					validArguments = false;
+			}
+			return { validArguments ? ResolveState::Unknown : ResolveState::Invalid, {}, false, name };
+		}
 		if (ownerType.empty() && FindSymbol(name, context) != nullptr) {
 			AddSemanticError(report, context.path, context.line, "call_target_not_callable", "a variable cannot be called as a subprogram");
 			return { ResolveState::Invalid, {}, false, name };
 		}
-		if (!ownerType.empty() && context.model.types.contains(ownerType)) {
+		if (staticAssembly || (!ownerType.empty() && context.model.types.contains(ownerType))) {
+			if (!staticAssembly && context.model.types.at(ownerType).baseType == "窗口" && !context.model.types.contains("窗口"))
+				return { ResolveState::Unknown, {}, false, name };
 			AddSemanticError(report, context.path, context.line, "member_not_found",
 				"the object type has no member command with this name: member=" + LocalTextToUtf8(name) +
 				", owner_type=" + LocalTextToUtf8(ownerType) + ", receiver=" + LocalTextToUtf8(receiverName));
@@ -1263,8 +1355,14 @@ EvaluatedExpression EvaluateExpression(
 		return { ResolveState::Valid, TypeInfo { .name = "文本型" }, false, {} };
 	case SourceExpressionKind::LogicalLiteral:
 		return { ResolveState::Valid, TypeInfo { .name = "逻辑型" }, false, {} };
-	case SourceExpressionKind::DateTimeLiteral:
+	case SourceExpressionKind::DateTimeLiteral: {
+		double value = 0;
+		if (!ParseSourceDateLiteral(node.text, value)) {
+			AddSemanticError(report, context.path, context.line, "invalid_date_literal", "invalid calendar date or time");
+			return { ResolveState::Invalid, {}, false, node.text };
+		}
 		return { ResolveState::Valid, TypeInfo { .name = "日期时间型" }, false, {} };
+	}
 	case SourceExpressionKind::ByteSetLiteral: {
 		ResolveState state = ResolveState::Valid;
 		TypeInfo elementType { .name = "通用型" };
@@ -1306,6 +1404,13 @@ EvaluatedExpression EvaluateExpression(
 		if (node.text == "真" || node.text == "假") return { ResolveState::Valid, TypeInfo { .name = "逻辑型" }, false, node.text };
 		if (!node.text.empty() && node.text.front() == '#') {
 			if (const auto it = context.model.constants.find(node.text); it != context.model.constants.end() && !it->second.name.empty()) return { ResolveState::Valid, it->second, false, node.text };
+			if (const auto* ref = FindNativeReference(context, node.text.substr(1), "constant")) {
+				const auto display = NativeDisplayName(context, *ref);
+				if (!display.empty() && !context.model.constants.contains("#" + display) && !context.model.resources.contains(display))
+					AddSemanticError(report, context.path, context.line, "constant_not_found",
+						"constant is not declared: " + LocalTextToUtf8(display));
+				return { ResolveState::Unknown, {}, false, node.text };
+			}
 			if (context.model.resources.contains(node.text.substr(1))) return { ResolveState::Valid, TypeInfo { .name = "字节集" }, false, node.text };
 			if (context.model.externalMetadataComplete) {
 				AddSemanticError(report, context.path, context.line, "constant_not_found", "constant or resource is not declared in the project or dependency metadata");
@@ -1314,6 +1419,14 @@ EvaluatedExpression EvaluateExpression(
 			return { ResolveState::Unknown, {}, false, node.text };
 		}
 		if (const Symbol* symbol = FindSymbol(node.text, context)) return { ResolveState::Valid, symbol->type, symbol->lvalue, node.text };
+		if (const auto* ref = FindNativeReference(context, node.text, "variable")) {
+			const auto display = NativeDisplayName(context, *ref);
+			if (!display.empty() && !FindSymbol(display, context) &&
+				!FindMemberOwner(context.program.formBaseType, display, context.model, false))
+				AddSemanticError(report, context.path, context.line, "symbol_not_found",
+					"variable is not declared: " + LocalTextToUtf8(display));
+			return { ResolveState::Unknown, {}, true, node.text };
+		}
 		if (context.program.hasFormBinding) {
 			if (!context.program.formBaseType.empty()) {
 				if (const auto typeIt = context.model.types.find(context.program.formBaseType); typeIt != context.model.types.end()) {
@@ -1430,6 +1543,16 @@ EvaluatedExpression EvaluateExpression(
 			return { ResolveState::Valid, member.type, member.lvalue, node.text };
 		}
 		if (FindMemberOwner(base.type.name, node.text, context.model, true)) return { ResolveState::Valid, TypeInfo {}, false, node.text };
+		if (typeIt->second.baseType == "窗口" && !context.model.types.contains("窗口"))
+			return { ResolveState::Unknown, {}, base.lvalue, node.text };
+		if (const auto* ref = FindNativeReference(context, node.text, "member")) {
+			const auto display = NativeDisplayName(context, *ref);
+			if (ref->library < 0 && !display.empty() &&
+				!FindMemberOwner(base.type.name, display, context.model, false))
+				AddSemanticError(report, context.path, context.line, "member_not_found",
+					"member is not declared: " + LocalTextToUtf8(display));
+			return { ResolveState::Unknown, {}, base.lvalue, node.text };
+		}
 		AddSemanticError(report, context.path, context.line, "member_not_found",
 			"the object type has no member with this name: member=" + LocalTextToUtf8(node.text) +
 			", owner_type=" + LocalTextToUtf8(base.type.name) + ", receiver=" + LocalTextToUtf8(base.name));
@@ -1525,7 +1648,7 @@ void ValidateCallStatement(
 		// .ec 的内部桥接器会把原生递增/递减操作导出成裸算术表达式，
 		// 例如“计数 ＋ 1”。它不是普通 E 源码的调用语句，但回封时
 		// 可由原生方法快照保留，不能作为确定性语法错误。
-		if (!context.model.externalMetadataComplete &&
+		if (context.model.ecBridge &&
 			parsed.root->kind == SourceExpressionKind::Binary &&
 			(parsed.root->text == "＋" || parsed.root->text == "－" ||
 				parsed.root->text == "+" || parsed.root->text == "-") &&
@@ -1720,7 +1843,6 @@ void ValidateFlowStatement(
 		else {
 			requireLogical(0);
 		}
-		if (context.flows != nullptr) context.flows->push_back(FlowContext { .kind = FlowContext::Kind::Switch, .conditionSwitch = true, .line = context.line });
 		return;
 	}
 	else if (token == ".判断") {
@@ -1747,25 +1869,35 @@ void ValidateMethodBody(
 	size_t commentedCountLoopStarts = 0;
 	for (std::size_t index = method.firstBodyLine; index <= method.lastBodyLine && index <= program.lines.size(); ++index) {
 		if (model.ecBridge && IsEscapedBodyLine(program.lines[index - 1])) continue;
-		const std::string rawLine = Trim(program.lines[index - 1]);
+		std::string rawLine = Trim(program.lines[index - 1]);
+		const bool disabled = rawLine.starts_with(".' ") || rawLine.starts_with(".判断开始断 (");
+		if (rawLine.starts_with(".' ")) {
+			if (!source_text::IsMaskedFlowBody(rawLine.substr(3))) continue;
+			rawLine = "." + rawLine.substr(3);
+		}
+		else if (rawLine.starts_with(".判断开始断 ("))
+			rawLine = ".判断开始 (" + rawLine.substr(std::string_view(".判断开始断 (").size());
 		if (model.ecBridge && rawLine.starts_with("' .计次循环首")) {
 			++commentedCountLoopStarts;
 			continue;
 		}
-		const std::string code = NormalizeSourceParentheses(Trim(StripComment(program.lines[index - 1])));
+		const std::string code = NormalizeSourceParentheses(Trim(StripComment(rawLine)));
 		if (code.empty() || StartsWith(code, "'") || code == ".版本 2") continue;
 		EvaluationContext context { .model = model, .program = program, .method = method, .flows = &flows, .path = program.path, .line = index };
 		if (code.front() == '.') {
 			const std::string token = DirectiveToken(code);
 			if (token == ".如果真" || token == ".如果") {
-				ValidateFlowStatement(code, context, report);
+				if (!disabled) ValidateFlowStatement(code, context, report);
 				flows.push_back(FlowContext { .kind = token == ".如果真" ? FlowContext::Kind::IfTrue : FlowContext::Kind::IfElse, .line = index });
 			}
-			else if (token == ".判断循环首") { ValidateFlowStatement(code, context, report); flows.push_back({ .kind = FlowContext::Kind::While, .line = index }); }
-			else if (token == ".循环判断首") { ValidateFlowStatement(code, context, report); flows.push_back({ .kind = FlowContext::Kind::DoWhile, .line = index }); }
-			else if (token == ".计次循环首") { ValidateFlowStatement(code, context, report); flows.push_back({ .kind = FlowContext::Kind::Count, .line = index }); }
-			else if (token == ".变量循环首") { ValidateFlowStatement(code, context, report); flows.push_back({ .kind = FlowContext::Kind::Variable, .line = index }); }
-			else if (token == ".判断开始") { ValidateFlowStatement(code, context, report); }
+			else if (token == ".判断循环首") { if (!disabled) ValidateFlowStatement(code, context, report); flows.push_back({ .kind = FlowContext::Kind::While, .line = index }); }
+			else if (token == ".循环判断首") { if (!disabled) ValidateFlowStatement(code, context, report); flows.push_back({ .kind = FlowContext::Kind::DoWhile, .line = index }); }
+			else if (token == ".计次循环首") { if (!disabled) ValidateFlowStatement(code, context, report); flows.push_back({ .kind = FlowContext::Kind::Count, .line = index }); }
+			else if (token == ".变量循环首") { if (!disabled) ValidateFlowStatement(code, context, report); flows.push_back({ .kind = FlowContext::Kind::Variable, .line = index }); }
+			else if (token == ".判断开始") {
+				if (!disabled) ValidateFlowStatement(code, context, report);
+				flows.push_back({ .kind = FlowContext::Kind::Switch, .conditionSwitch = true, .line = index });
+			}
 			else if (token == ".如果真结束") { if (flows.empty() || flows.back().kind != FlowContext::Kind::IfTrue) AddSemanticError(report, program.path, index, "flow_end_unexpected", "if-true end does not match the open flow block"); else flows.pop_back(); }
 			else if (token == ".如果结束") { if (flows.empty() || flows.back().kind != FlowContext::Kind::IfElse) AddSemanticError(report, program.path, index, "flow_end_unexpected", "if end does not match the open flow block"); else flows.pop_back(); }
 			else if (token == ".否则") { if (flows.empty() || flows.back().kind != FlowContext::Kind::IfElse) AddSemanticError(report, program.path, index, "else_unexpected", "else is outside an if block"); }
@@ -1777,10 +1909,10 @@ void ValidateMethodBody(
 					--commentedCountLoopStarts;
 					continue;
 				}
-				if (token == ".循环判断尾") ValidateFlowStatement(code, context, report);
+				if (!disabled && token == ".循环判断尾") ValidateFlowStatement(code, context, report);
 				if (flows.empty() || flows.back().kind != expected) AddSemanticError(report, program.path, index, "flow_end_unexpected", "loop end does not match the open flow block"); else flows.pop_back();
 			}
-			else if (token == ".判断") { ValidateFlowStatement(code, context, report); }
+			else if (token == ".判断") { if (!disabled) ValidateFlowStatement(code, context, report); }
 			else if (token == ".默认" || token == ".判断结束") { if (token == ".判断结束") { if (flows.empty() || flows.back().kind != FlowContext::Kind::Switch) AddSemanticError(report, program.path, index, "switch_end_unexpected", "switch end does not match the open switch"); else flows.pop_back(); } }
 			else if (token == ".支持库") { /* page-level declaration already handled */ }
 			else { /* declaration directives are handled by the structural preflight */ }
@@ -1833,10 +1965,19 @@ void ValidateCrossPageNames(const ProjectBundle& bundle, SourcePreflightReport& 
 void ValidateProjectBundleSemantics(const ProjectBundle& bundle, SourcePreflightReport& report)
 {
 	SemanticModel model;
+	for (const auto& page : bundle.nativeSourceSnapshots) {
+		if (std::any_of(page.methods.begin(), page.methods.end(), [](const auto& method) {
+				return !method.identityReferences.empty();
+			})) {
+			model.displayNames = ReadNativeDisplayNames(bundle.nativeSourceBytes, bundle.sourcePath);
+			break;
+		}
+	}
 	std::unordered_set<std::string> nativeEquivalentSourcePaths;
-	// 拆包目录的公开文本不一定能还原匿名原生类型、隐藏符号和全部支持库
-	// 元数据。只要原生快照仍在，这些符号只能判定为未知，不能当成确定错误。
-	if (bundle.sourceFileKind == SourceFileKind::EC || !bundle.nativeSourceBytes.empty()) {
+	// update 保留原生编号但会清空摘要。声明或资源已经改变时，即使页面文本
+	// 没改也要重新检查其引用，不能再以旧快照为依据忽略缺失的名称。
+	if (bundle.sourceFileKind == SourceFileKind::EC ||
+		(!bundle.nativeSourceBytes.empty() && !bundle.nativeBundleDigest.empty())) {
 		model.externalMetadataComplete = false;
 		model.ecBridge = bundle.sourceFileKind == SourceFileKind::EC;
 		const size_t sourceLimit = (std::min)(bundle.sourceFiles.size(), bundle.nativeSourceSnapshots.size());
@@ -1850,11 +1991,14 @@ void ValidateProjectBundleSemantics(const ProjectBundle& bundle, SourcePreflight
 		}
 	}
 	for (const BundleBinaryResource& resource : bundle.resources) model.resources.insert(resource.logicalName);
-	CollectGlobalPage(bundle.globalText, model, report);
+	CollectGlobalPage(bundle.globalText, model);
 	CollectStructPage(bundle.dataTypeText, model);
 	CollectDllPage(bundle.dllDeclareText, model);
 	CollectConstantPage(bundle.constantText, model);
-	for (const BundleSourceFile& file : bundle.sourceFiles) CollectProgramSource(file, model);
+	for (size_t index = 0; index < bundle.sourceFiles.size(); ++index) {
+		CollectProgramSource(bundle.sourceFiles[index], model,
+			index < bundle.nativeSourceSnapshots.size() ? &bundle.nativeSourceSnapshots[index] : nullptr);
+	}
 	CollectFormSymbols(bundle, model, report);
 	AddBuiltinCallables(model);
 	CollectDependencies(bundle, model);

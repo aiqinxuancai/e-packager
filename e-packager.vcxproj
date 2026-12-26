@@ -270,6 +270,7 @@
 	<ClInclude Include="src\compiler\blackmoon\bm_mem_scan.h" />
 	<ClInclude Include="src\compiler\blackmoon\bm_string.h" />
 	<ClInclude Include="src\compiler\blackmoon\sdk\elib_sdk.h" />
+    <ClInclude Include="src\NativeBinding.h" />
     <ClInclude Include="src\PathHelper.h" />
     <ClInclude Include="src\RuntimeLogger.h" />
     <ClInclude Include="src\OperationStageTimer.h" />

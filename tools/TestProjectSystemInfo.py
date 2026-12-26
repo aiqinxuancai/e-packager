@@ -33,12 +33,14 @@ def save_meta(workspace, meta):
 def main():
     sys.stdout.reconfigure(errors='replace')
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--module-source', type=Path, required=True)
+    parser.add_argument('--module-source', type=Path, required=True, help='易模块源工程 .e，不能使用已编译的 .ec')
     parser.add_argument('--legacy-tool', type=Path)
     parser.add_argument('--ide', type=Path)
     parser.add_argument('--launcher', type=Path)
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
+    if args.module_source.suffix.lower() != '.e':
+        parser.error('--module-source 需要易模块源工程 .e，已编译的 .ec 不包含完整源码声明')
     assert bool(args.ide) == bool(args.launcher)
     repo = Path(__file__).resolve().parent.parent
     output = (args.output or repo / 'temp' / f'issue11-{uuid.uuid4().hex}').resolve()
@@ -85,8 +87,14 @@ def main():
         updated = root / 'updated.e'
         run(tool, 'pack', workspace, updated)
         assert system_bytes(updated) == expected
-        assert not (workspace / 'project/.native_source.bin').exists()
-        passed(arch, 'resource-update-without-native-bytes')
+        assert (workspace / 'project/.native_source.bin').read_bytes() == original.read_bytes()
+        assert (workspace / 'project/.native_source_map.json').is_file()
+        assert not read_json(workspace / 'project/_meta.json')['nativeBundleDigest']
+        refreshed = root / 'resource-decoded'
+        run(decoder, 'unpack', updated, refreshed, '--main-only')
+        entry = next(r for r in read_json(refreshed / 'image/list.json')['items'] if r['logicalName'] == 'issue11_resource')
+        assert (refreshed / entry['relativePath']).read_bytes() == resource.read_bytes()
+        passed(arch, 'resource-update-preserves-native-identities')
         if args.ide:
             compile_project(args.launcher, args.ide, edited, root / 'edited.ec', 'auto')
             compile_project(args.launcher, args.ide, updated, root / 'updated.ec', 'auto')

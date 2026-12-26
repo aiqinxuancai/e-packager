@@ -1,4 +1,5 @@
 ﻿param([string]$OutputRoot = "$PSScriptRoot/../temp/support-properties-$([guid]::NewGuid().ToString('N'))")
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $OutputRoot = [IO.Path]::GetFullPath($OutputRoot)
@@ -105,7 +106,9 @@ foreach ($arch in @('Win32', 'x64')) {
     if ((Get-FileHash -LiteralPath (Join-Path $decoded $resource[0].relativePath)).Hash -ne
         (Get-FileHash -LiteralPath $resourcePath).Hash) { throw 'Resource content changed' }
     $actual = [IO.File]::ReadAllText((Join-Path $decoded 'src/程序集1.txt'))
-    if ((Normalize $actual) -cne (Normalize $source)) { throw "$arch source mismatch: $actual" }
+    # IDE 的数组下标和字节集使用固定间距，取余运算符写成全角。
+    $canonical = $source.Replace('画布组[', '画布组 [').Replace(' % ', ' ％ ').Replace('{0}', '{ 0 }').Replace('{255, 0}', '{ 255, 0 }')
+    if ((Normalize $actual) -cne (Normalize $canonical)) { throw "$arch source mismatch: $actual" }
     $invalidCases = @{
         'invalid-date' = @{ Source = $source.Replace('[2024年02月29日12时34分56秒]', '[2023年02月29日12时34分56秒]'); Code = 'invalid_date_literal' }
         'unknown' = @{ Source = $source.Replace('画布.画板背景色', '画布.不存在的属性'); Code = 'member_not_found' }
@@ -114,7 +117,7 @@ foreach ($arch in @('Win32', 'x64')) {
     foreach ($entry in $invalidCases.GetEnumerator()) {
         [IO.File]::WriteAllText($sourcePath, $entry.Value.Source, [Text.UTF8Encoding]::new($true))
         try {
-            $diagnostic = & $tool pack $workspace (Join-Path $OutputRoot "$arch-$($entry.Key).e") 2>&1 | Out-String
+            $diagnostic = & $tool validate $workspace --level semantic 2>&1 | Out-String
             if ($LASTEXITCODE -eq 0 -or -not $diagnostic.Contains($entry.Value.Code)) {
                 throw "$arch invalid property test failed: $diagnostic"
             }

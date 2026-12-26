@@ -1,6 +1,7 @@
 ﻿"""验证 issue #16：语义回包保留空白语句、空子程序及各类流程块的空行。"""
 import argparse
 import base64
+from TestNativeReferenceRoundtrip import Indexer
 import difflib
 import json
 from pathlib import Path
@@ -133,9 +134,15 @@ def main():
             check_source(expected, (workspace / 'src' / name).read_text(encoding='utf-8-sig'))
         for method in methods(workspace):
             original_method = next(m for m in native_methods if m['id'] == method['id'])
-            # 原生样本所有方法的行/块位置表均保持一致，验证流程线使用的结构数据。
-            for field in ('lineOffset', 'blockOffset'):
-                assert method[field] == original_method[field], (method['name'], field)
+            # 未检查文本转成原生调用后长度会改变，空分支还需插入可编辑的空行。
+            # 独立遍历整个语法树，逐个验证偏移量指向的确实是当前语句和流程边界。
+            for current in (original_method, method):
+                offsets = Indexer(base64.b64decode(current['expressionData'])).run()
+                for field, expected in zip(('lineOffset', 'blockOffset'), offsets):
+                    assert base64.b64decode(current[field]) == expected, (current['name'], field)
+            if original_method['expressionData'] == method['expressionData']:
+                for field in ('lineOffset', 'blockOffset'):
+                    assert method[field] == original_method[field], (method['name'], field)
             if method['id'] in empty_methods:
                 original_method = empty_methods[method['id']]
                 for field in ('expressionData', 'lineOffset', 'blockOffset'):

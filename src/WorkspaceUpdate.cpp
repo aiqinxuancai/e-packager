@@ -151,7 +151,14 @@ bool BuildEComDependencyFromInput(
 	if (outDependency.name.empty()) {
 		outDependency.name = resolvedPath.stem().string();
 	}
-	outDependency.path = "$" + resolvedPath.filename().string();
+	outDependency.path = resolvedPath.string();
+	// IDE 只会打开第一个命中的同名文件，不能把其它目录的模块缩写成 $ 引用。
+	for (const auto& path : BuildIdeModuleLookupCandidates(sourcePath, "$" + PathToUtf8(resolvedPath.filename()))) {
+		if (!std::filesystem::is_regular_file(path, ec)) continue;
+		if (std::filesystem::equivalent(path, resolvedPath, ec))
+			outDependency.path = "$" + resolvedPath.filename().string();
+		break;
+	}
 	outDependency.reExport = false;
 	outResolvedPath = PathToUtf8(resolvedPath);
 	return true;
@@ -508,9 +515,8 @@ bool Apply(e2txt::ProjectBundle& bundle, const std::filesystem::path& workspace,
 	if (!PlanResourceCleanup(bundle, workspace, removedPaths, result, error)) return false;
 	if (result.addedEcom + result.addedElib + result.addedImage + result.addedAudio +
 		result.removedEcom + result.removedElib + result.removedImage + result.removedAudio > 0) {
+		// 禁止原样回包，保留原生引用供语义重建时核对身份。
 		bundle.nativeBundleDigest.clear();
-		bundle.nativeSourceBytes.clear();
-		bundle.nativeSourceSnapshots.clear();
 	}
 	return true;
 }

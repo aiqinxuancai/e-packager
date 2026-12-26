@@ -1699,11 +1699,6 @@ std::string BuildDumpTextUtf8(const LoadedSupportLibraryDump& dump)
 	return dump.headerUtf8 + LocalToUtf8Text(body.str());
 }
 
-std::string BuildVersionTextMajorMinor(const LoadedSupportLibraryDump& dump)
-{
-	return std::to_string(dump.majorVersion) + "." + std::to_string(dump.minorVersion);
-}
-
 std::string ResolveDependencyLibraryName(const e2txt::Dependency& dependency)
 {
 	if (!TrimAsciiCopy(dependency.fileName).empty()) {
@@ -2014,12 +2009,6 @@ bool TryBuildDependencyFromInput(
 	outResult = {};
 	outError.clear();
 
-#if !defined(_M_IX86)
-	(void)sourcePath;
-	(void)inputText;
-	outError = "add_elib_requires_win32";
-	return false;
-#else
 	const std::string trimmedInput = TrimAsciiCopy(inputText);
 	if (trimmedInput.empty()) {
 		outError = "empty_support_library_input";
@@ -2041,8 +2030,9 @@ bool TryBuildDependencyFromInput(
 		return false;
 	}
 
-	LoadedSupportLibraryDump dump;
-	if (!TryLoadSupportLibraryDump(resolvedPath, dump, outError)) {
+	// 只需名称、GUID 和版本。x64 通过已有的 Win32 元数据进程读取 32 位支持库。
+	LibraryMetadata dump;
+	if (!LoadSupportLibraryMetadata(resolvedPath, dump, outError)) {
 		outError = "support_library_load_failed: " + PathToUtf8(resolvedPath) + " => " + outError;
 		return false;
 	}
@@ -2054,13 +2044,12 @@ bool TryBuildDependencyFromInput(
 		? resolvedPath.filename().string()
 		: resolvedPath.stem().string();
 	dependency.guid = dump.guid;
-	dependency.versionText = BuildVersionTextMajorMinor(dump);
+	dependency.versionText = std::to_string(dump.majorVersion) + "." + std::to_string(dump.minorVersion);
 	dependency.name = dump.name.empty() ? dependency.fileName : dump.name;
 
 	outResult.dependency = std::move(dependency);
 	outResult.resolvedPath = PathToUtf8(resolvedPath);
 	return true;
-#endif
 }
 
 }  // namespace support_library_public_info

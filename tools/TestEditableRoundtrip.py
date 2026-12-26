@@ -56,6 +56,9 @@ def main():
             actual = (decoded / "src/程序集1.txt").read_text(encoding="utf-8-sig")
             # The decoder omits a redundant library qualifier when no user symbol collides.
             expected_source = source.replace("krnln::", "") if name == "qualified" else source
+            # 旧式引号停用流程会规范化为 IDE 的显式写法，普通注释原样保留。
+            if name == "masked":
+                expected_source = source.replace("' .如果真 (", ".' 如果真 (").replace("' .如果真结束", ".如果真结束")
             assert [line.rstrip() for line in expected_source.splitlines() if line.strip()] == [line.rstrip() for line in actual.splitlines() if line.strip()], actual
             if name == "qualified":
                 mapping = json.loads((decoded / "project/.native_source_map.json").read_text(encoding="utf-8-sig"))

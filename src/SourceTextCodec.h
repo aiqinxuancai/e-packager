@@ -17,6 +17,12 @@ inline bool IsMaskedFlowBody(std::string_view body)
     return false;
 }
 
+// 判断空流程、循环尾和分支是否属于指定流程开头。
+bool IsMaskedFlowBoundary(std::string_view opener, std::string_view next);
+
+// 将有实际结构的旧式停用标记投影给两个源码检查器，保留原始行号及注释。
+void NormalizeFlowForValidation(std::vector<std::string>& lines);
+
 // 内部文本字面量编码集中维护；目录原生文本不把此前缀当成用户转义指令。
 std::string EncodeLiteral(const std::string& text, bool longText = false);
 std::string DecodePayload(const std::string& text);

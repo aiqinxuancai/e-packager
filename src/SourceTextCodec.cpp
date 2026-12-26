@@ -273,5 +273,38 @@ ParsedProgramText ParseIdeProgram(const std::string& displayed)
     return result;
 }
 
+bool IsMaskedFlowBoundary(std::string_view opener, std::string_view next)
+{
+    const auto token = [](std::string_view code) { return code.substr(0, code.find_first_of(" \t(")); };
+    const auto start = token(opener), end = token(next);
+    if (start != ".判断开始" && opener.find('(') == std::string_view::npos) return false;
+    return (start == ".如果真" && end == ".如果真结束") ||
+        (start == ".如果" && (end == ".否则" || end == ".如果结束")) ||
+        (start == ".判断循环首" && end == ".判断循环尾") ||
+        (start == ".循环判断首" && end == ".循环判断尾") ||
+        (start == ".计次循环首" && end == ".计次循环尾") ||
+        (start == ".变量循环首" && end == ".变量循环尾") ||
+        (start == ".判断开始" && (end == ".判断" || end == ".默认" || end == ".判断结束"));
+}
+
+void NormalizeFlowForValidation(std::vector<std::string>& lines)
+{
+    // 引号开头的流程和未加引号的边界必须一起入栈。缩进体缺尾时
+    // 由正文解析器给出带页名、方法名和行号的原始语法错误。
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const auto indent = lines[i].find_first_not_of(" \t");
+        if (indent == std::string::npos || lines[i].compare(indent, 3, "' .") != 0) continue;
+        const auto opener = std::string_view(lines[i]).substr(indent + 2);
+        if (!IsMaskedFlowBody(opener.substr(1))) continue;
+        for (size_t j = i + 1; j < lines.size(); ++j) {
+            const auto depth = lines[j].find_first_not_of(" \t");
+            if (depth == std::string::npos || depth > indent) continue;
+            if (depth == indent && IsMaskedFlowBoundary(opener, std::string_view(lines[j]).substr(depth)))
+                lines[i].replace(indent, 3, ".' ");
+            break;
+        }
+    }
+}
+
 } // namespace e2txt::source_text
 

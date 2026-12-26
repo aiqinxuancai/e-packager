@@ -4,6 +4,7 @@ param(
 	[string]$TemplatePath = ""
 )
 
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
 
@@ -34,16 +35,6 @@ function Invoke-Packager {
 	return $output.Trim()
 }
 
-function Invoke-PackagerExpectFailure {
-	param([Parameter(Mandatory)][string[]]$Arguments)
-
-	$output = & $PackagerPath @Arguments 2>&1 | Out-String
-	if ($LASTEXITCODE -eq 0) {
-		throw "e-packager unexpectedly succeeded`ncommand: $PackagerPath $($Arguments -join ' ')`n$output"
-	}
-	return $output.Trim()
-}
-
 function Write-Utf8BomFile {
 	param(
 		[Parameter(Mandatory)][string]$Path,
@@ -69,6 +60,9 @@ function Add-ProgramPage {
 	$metadata = Get-Content -Raw -Encoding UTF8 -LiteralPath $metadataPath | ConvertFrom-Json
 	$metadata.sourceFiles = @($metadata.sourceFiles) + [pscustomobject]@{
 		key = $key
+		identityBindings = $false
+		callBindings = $false
+		literalFormat = "ide"
 		logicalName = $LogicalName
 		relativePath = $relativePath
 	}
@@ -212,15 +206,18 @@ try {
 确定不存在的函数 ()
 返回 (0)
 "@
-	$unknownFailure = Invoke-PackagerExpectFailure -Arguments @("pack", $unknownWorkspace, $unknownOutput)
-	if ($unknownFailure -notmatch "code=call_not_found" -and
-		$unknownFailure -notmatch "function_not_found: 确定不存在的函数") {
-		throw "Unknown function did not produce a name-resolution diagnostic:`n$unknownFailure"
+	$unknownFailure = Invoke-Packager -Arguments @("pack", $unknownWorkspace, $unknownOutput)
+	if (-not $unknownFailure.Contains("source_preserved_unexamined") -or
+		-not $unknownFailure.Contains("function_not_found: 确定不存在的函数")) {
+		throw "未解析命令缺少诊断：$unknownFailure"
 	}
-	if (Test-Path -LiteralPath $unknownOutput) {
-		throw "Unknown function produced an output file: $unknownOutput"
+	Invoke-Packager -Arguments @("unpack", $unknownOutput, "$unknownRoot/decoded", "--main-only") | Out-Null
+	$map = Get-Content -Raw -Encoding UTF8 "$unknownRoot/decoded/project/.native_source_map.json" | ConvertFrom-Json
+	$data = [Convert]::FromBase64String($map[0].methods[0].expressionData)
+	if ([BitConverter]::ToInt16($data, 5) -ne -1 -or [BitConverter]::ToInt16($data, 7) -ne 0x40) {
+		throw "未知命令被绑定到已声明的函数"
 	}
-	Write-Host "PASS unknown_function_is_rejected"
+	Write-Host "PASS 未解析命令保留原文和诊断"
 
 	Write-Host "All $($cases.Count) local function resolution cases and the unknown-function negative case passed."
 }

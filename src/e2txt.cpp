@@ -3305,6 +3305,26 @@ public:
 		return it == m_identityReferences.end() ? std::vector<BundleNativeReference>{} : it->second;
 	}
 
+	const auto& NativeNames() const { return m_userNameCache; }
+	const auto& ControlOwners() const { return m_controlFormById; }
+
+	void BeginBody(const std::vector<std::string>* lines) { m_renderedLines = lines; }
+
+	auto TakeBindings(std::int32_t methodId)
+	{
+		auto found = m_bindings.find(methodId);
+		return found == m_bindings.end() ? std::vector<BundleNativeMethodSnapshot::BoundReference>{}
+			: std::move(found->second);
+	}
+
+	std::string RecordBinding(std::int32_t id, std::int16_t library,
+		const std::string& name, const std::string& kind) const
+	{
+		if (!m_ideDisplay && m_currentFunction && m_renderedLines && !name.empty())
+			m_bindings[m_currentFunction->header.dwId].push_back({id, library, name, kind, m_renderedLines->size()});
+		return name;
+	}
+
 	void HintReferenceType(std::int32_t id, std::int32_t type) const
 	{
 		if (!m_ideDisplay && m_currentFunction)
@@ -3360,7 +3380,8 @@ public:
 			const auto owner = m_declaredMembers.find(ownerType);
 			detached = detached || owner == m_declaredMembers.end() || !owner->second.contains(id);
 		}
-		if (m_ideDisplay || !m_currentFunction || (!detached && !m_retiredIds.contains(id))) return ResolveUserName(id);
+		if (m_ideDisplay || !m_currentFunction || (!detached && !m_retiredIds.contains(id)))
+			return RecordBinding(id, library, ResolveUserName(id), kind);
 		auto& alias = m_retiredAliases[id];
 		if (alias.empty()) {
 			alias = MakeUnresolvedName(id);
@@ -3449,7 +3470,7 @@ public:
 			[&]() -> std::optional<CallableSymbol> { return CallableSymbol{ libraryIndex, commandId }; });
 		if (qualifyGlobal && bound && (bound->libraryId != libraryIndex || bound->methodId != commandId))
 			return symbols->fileName + "::" + name;
-		return name;
+		return RecordBinding(commandId, libraryIndex, name, "function");
 	}
 
 	std::string ResolveLibConstantName(std::int16_t libraryIndex, std::int32_t constantId)
@@ -3467,7 +3488,7 @@ public:
 			return stream.str();
 		}
 		const std::string& name = symbols->constantNames[static_cast<size_t>(constantId)];
-		return name.empty() ? std::string("_Lib") + std::to_string(libraryIndex) + "Const" + std::to_string(constantId) : name;
+		return name.empty() ? std::string("_Lib") + std::to_string(libraryIndex) + "Const" + std::to_string(constantId) : RecordBinding(constantId, libraryIndex, name, "constant");
 	}
 
 	std::string ResolveLibTypeName(std::int16_t libraryIndex, std::int32_t typeId)
@@ -3497,7 +3518,7 @@ public:
 			if (symbols && typeId >= 0 && static_cast<size_t>(typeId) < symbols->dataTypes.size()) {
 				const auto& members = symbols->dataTypes[static_cast<size_t>(typeId)].memberNames;
 				if (memberId >= 0 && static_cast<size_t>(memberId) < members.size() && !members[memberId].empty())
-					return members[memberId];
+					return RecordBinding(memberId + 1, libraryIndex, members[memberId], "member");
 			}
 		}
 		std::string name = "_Lib" + std::to_string(libraryIndex) + "Type" + std::to_string(typeId) + "Mem" + std::to_string(memberId);
@@ -4143,6 +4164,8 @@ private:
 	std::unordered_map<std::int32_t, std::int32_t> m_variableTypes;
 	std::unordered_set<std::int32_t> m_retiredIds;
 	mutable std::unordered_map<std::int32_t, std::string> m_retiredAliases;
+	const std::vector<std::string>* m_renderedLines = nullptr;
+	mutable std::unordered_map<std::int32_t, std::vector<BundleNativeMethodSnapshot::BoundReference>> m_bindings;
 	mutable std::unordered_map<std::int32_t, std::vector<BundleNativeReference>> m_identityReferences;
 	mutable std::unordered_map<std::int32_t, std::unordered_map<std::int32_t, std::int32_t>> m_referenceTypes;
 	const FunctionInfo* m_currentFunction = nullptr;
@@ -5982,6 +6005,38 @@ void AppendStatementLines(const StatementBlock& block, SymbolResolver& resolver,
 	}
 }
 
+bool TryParseFunctionBody(
+	const std::vector<std::uint8_t>& expressionData,
+	size_t start,
+	std::unique_ptr<StatementBlock>& block,
+	std::string* outError)
+{
+	ByteReader reader(expressionData);
+	if (!reader.SetPosition(start)) return false;
+	std::string parseError;
+	if (!ParseStatementBlock(reader, block, &parseError, false) || block == nullptr) {
+		if (outError != nullptr) {
+			*outError = parseError.empty() ? "function_body_parse_failed" : parseError;
+		}
+		return false;
+	}
+	if (reader.position() != expressionData.size()) {
+		if (outError != nullptr) {
+			std::ostringstream stream;
+			stream << "function_body_trailing_bytes@0x" << std::hex << std::uppercase
+				<< reader.position();
+			if (reader.position() < expressionData.size()) {
+				stream << ":next=0x"
+					<< std::setw(2) << std::setfill('0')
+					<< static_cast<int>(expressionData[reader.position()]);
+			}
+			*outError = stream.str();
+		}
+		return false;
+	}
+	return true;
+}
+
 bool TryRenderFunctionBody(const FunctionInfo& functionInfo, SymbolResolver& resolver, std::vector<std::string>& outLines, std::string* outError)
 {
 	resolver.SetCurrentFunction(&functionInfo);
@@ -5993,31 +6048,24 @@ bool TryRenderFunctionBody(const FunctionInfo& functionInfo, SymbolResolver& res
 		return true;
 	}
 
-	ByteReader reader(functionInfo.expressionData);
 	std::unique_ptr<StatementBlock> block;
-	std::string parseError;
-	if (!ParseStatementBlock(reader, block, &parseError, false) || block == nullptr) {
-		if (outError != nullptr) {
-			*outError = parseError.empty() ? "function_body_parse_failed" : parseError;
-		}
-		return false;
-	}
-	if (reader.position() != functionInfo.expressionData.size()) {
-		if (outError != nullptr) {
-			std::ostringstream stream;
-			stream << "function_body_trailing_bytes@0x" << std::hex << std::uppercase
-				<< reader.position();
-			if (reader.position() < functionInfo.expressionData.size()) {
-				stream << ":next=0x"
-					<< std::setw(2) << std::setfill('0')
-					<< static_cast<int>(functionInfo.expressionData[reader.position()]);
-			}
-			*outError = stream.str();
-		}
-		return false;
+	const auto& data = functionInfo.expressionData;
+	if (!TryParseFunctionBody(data, 0, block, outError)) {
+		// 旧语句残片可能被误读为结束标记。只有从头解析失败时才按第一行重试。
+		std::int32_t firstLine = 0;
+		if (!ByteReader(functionInfo.lineOffset).ReadI32(firstLine) || firstLine <= 0 ||
+			static_cast<size_t>(firstLine) >= data.size()) return false;
+		size_t start = static_cast<size_t>(firstLine);
+		// “判断”的行偏移指向首个分支，块头还在前一个字节。
+		if (data[start] == 0x6E && data[start - 1] == 0x6D) --start;
+		if (start == 0 || !TryParseFunctionBody(data, start, block, nullptr) || block->items.empty())
+			return false;
+		if (outError != nullptr) outError->clear();
 	}
 
+	resolver.BeginBody(&outLines);
 	AppendStatementLines(*block, resolver, 0, outLines);
+	resolver.BeginBody(nullptr);
 	return true;
 }
 
@@ -6089,15 +6137,21 @@ void BuildProgramPages(
 			if (functionInfo == nullptr || (!options.includeImportedFunctions && !IsRequiredBaseClass(sections, pageInfo.header.dwId) && IsImportedFunction(*functionInfo))) {
 				continue;
 			}
+			const auto appendFailure = [&](const std::string& error) {
+				TraceLine("BuildProgramPages body_parse_failed func=" + TrimAsciiCopy(functionInfo->name) + " error=" + error);
+				page.nativeParseErrors.emplace(functionInfo->header.dwId, error);
+				AppendLine(page, "");
+				AppendLine(page, "' native_parse_failed: " + error);
+			};
 			try {
-			AppendLine(page, BuildDefinitionLine(
-				"子程序",
-				{
-					TrimAsciiCopy(resolver.ResolveUserName(functionInfo->header.dwId)),
-					ResolveTypeWithHints(functionInfo->returnType, resolver, hints),
-					(functionInfo->attr & 0x8) != 0 ? "公开" : std::string(),
-					functionInfo->comment,
-				}));
+				AppendLine(page, BuildDefinitionLine(
+					"子程序",
+					{
+						TrimAsciiCopy(resolver.ResolveUserName(functionInfo->header.dwId)),
+						ResolveTypeWithHints(functionInfo->returnType, resolver, hints),
+						(functionInfo->attr & 0x8) != 0 ? "公开" : std::string(),
+						functionInfo->comment,
+					}));
 
 				for (const auto& param : functionInfo->params) {
 					AppendLine(page, BuildMethodParameterLine(param, resolver, &hints));
@@ -6118,22 +6172,14 @@ void BuildProgramPages(
 					}
 				}
 				else {
-					TraceLine("BuildProgramPages body_parse_failed func=" + TrimAsciiCopy(functionInfo->name) + " error=" + bodyError);
-					AppendLine(page, "");
-					AppendLine(page, "' native_parse_failed: " + bodyError);
+					appendFailure(bodyError);
 				}
 			}
 			catch (const std::exception& ex) {
-				const std::string error = std::string("exception: ") + ex.what();
-				TraceLine("BuildProgramPages exception func=" + TrimAsciiCopy(functionInfo->name) + " error=" + error);
-				AppendLine(page, "");
-				AppendLine(page, "' native_parse_failed: " + error);
+				appendFailure(std::string("exception: ") + ex.what());
 			}
 			catch (...) {
-				const std::string error = "exception: unknown";
-				TraceLine("BuildProgramPages exception func=" + TrimAsciiCopy(functionInfo->name) + " error=" + error);
-				AppendLine(page, "");
-				AppendLine(page, "' native_parse_failed: " + error);
+				appendFailure("exception: unknown");
 			}
 
 			AppendLine(page, "");
@@ -7749,7 +7795,8 @@ bool BuildBundleFromSections(
 	const ModuleSections& sections,
 	const std::string& sourcePath,
 	const GenerateOptions& requestedOptions,
-	ProjectBundle& outBundle)
+	ProjectBundle& outBundle,
+	bool reportParseErrors)
 {
 	runtime_logger::OperationStageTimer timer("build_bundle", sourcePath);
 	Document document;
@@ -7777,6 +7824,8 @@ bool BuildBundleFromSections(
 
 	ProjectBundle bundle;
 	bundle.sourcePath = sourcePath;
+	bundle.nativeNames = resolver.NativeNames();
+	bundle.nativeControlOwners = resolver.ControlOwners();
 	bundle.sourceFileKind = DetectSourceFileKindFromPath(sourcePath);
 	bundle.projectName = document.projectName;
 	bundle.projectNameStored = sections.hasUserInfo && !TrimAsciiCopy(sections.userInfo.programName).empty();
@@ -7788,8 +7837,17 @@ bool BuildBundleFromSections(
 	bundle.dependencies = document.dependencies;
 	for (const auto& page : sections.program.codePages)
 		bundle.nativeClassOrder.push_back(page.header.dwId);
-	for (const auto& method : sections.program.functions)
+	const auto rememberPlaceholder = [&](std::int32_t id, const char* prefix) {
+		const auto& display = resolver.ResolveUserName(id);
+		if (display == prefix + std::to_string(static_cast<std::uint32_t>(id)))
+			bundle.nativePlaceholderNames.emplace(id, display);
+	};
+	for (const auto& method : sections.program.functions) {
 		bundle.nativeMethodOrder.push_back(method.header.dwId);
+		if (method.name.empty()) rememberPlaceholder(method.header.dwId, "匿名子程序_");
+		for (const auto& local : method.locals)
+			if (local.name.empty()) rememberPlaceholder(local.marker, "匿名局部变量_");
+	}
 	for (const auto& item : sections.program.dataTypes)
 		bundle.nativeStructOrder.push_back(item.header.dwId);
 	for (const auto& item : sections.program.dlls)
@@ -7980,10 +8038,20 @@ bool BuildBundleFromSections(
 					methodSnapshot.textDigest = ComputeSnapshotMethodDigest(methodTextSnapshot);
 				}
 				methodSnapshot.id = functionInfo->header.dwId;
+				if (const auto error = page.nativeParseErrors.find(methodSnapshot.id); error != page.nativeParseErrors.end()) {
+					methodSnapshot.nativeParseError = error->second;
+					if (reportParseErrors) {
+						AddRuntimeWarning("native_parse_failed: file=" +
+							PathToUtf8(std::filesystem::path(bundle.sourceFiles.back().relativePath)) +
+							", method=" + PathToUtf8(std::filesystem::path(resolver.ResolveUserName(methodSnapshot.id))) +
+							", reason=" + NormalizeDiagnosticUtf8(error->second) + ", source=" + sourcePath);
+					}
+				}
 				methodSnapshot.memoryAddress = functionInfo->header.dwUnk;
 				methodSnapshot.attr = functionInfo->attr;
 				methodSnapshot.returnType = functionInfo->returnType;
 				methodSnapshot.unresolvedVariables = resolver.UnresolvedVariables(functionInfo->header.dwId);
+				methodSnapshot.bindings = resolver.TakeBindings(functionInfo->header.dwId);
 				methodSnapshot.identityReferences = resolver.IdentityReferences(functionInfo->header.dwId);
 				for (const auto& param : functionInfo->params) {
 					methodSnapshot.paramIds.push_back(param.marker);
@@ -8442,6 +8510,8 @@ bool ExtractNativeDependencySymbols(
 		NativeDependencySymbolRecord item;
 		item.name = record.name;
 		item.path = record.path;
+		item.fileSize = record.fileSize;
+		item.fileTime = record.fileTime;
 		item.reExport = record.reExport;
 		item.definedIds.reserve(record.definedIds.size());
 		for (const auto& range : record.definedIds) {
@@ -8764,6 +8834,44 @@ std::string ComputeBundleDigestInternal(const ProjectBundle& bundle, const bool 
 
 }  // namespace
 
+std::unordered_map<std::int32_t, std::string> ReadNativeDisplayNames(
+	const std::vector<std::uint8_t>& bytes, const std::string& sourcePath)
+{
+	ModuleSections sections;
+	if (!ParseModuleSectionsFromBytes(bytes, sections, nullptr)) return {};
+	SymbolResolver resolver(sections.program, sections.resources, sourcePath, &sections.losable.removedDefinedItems);
+	return resolver.NativeNames();
+}
+
+bool ReadDependencyPublicHeader(const std::string& sourcePath, const Dependency& dependency, std::string& outText, bool resourcesOnly)
+{
+	outText.clear();
+	auto candidates = BuildModuleFileLookupCandidates(Utf8PathToPath(sourcePath), PathToUtf8(std::filesystem::path(dependency.path)));
+	if (!dependency.resolvedPath.empty())
+		candidates.push_back(Utf8PathToPath(dependency.resolvedPath));
+	std::error_code ec;
+	const auto path = std::find_if(candidates.begin(), candidates.end(), [&](const auto& candidate) {
+		return std::filesystem::is_regular_file(candidate, ec);
+	});
+	if (path == candidates.end()) return false;
+	const auto modulePath = PathToUtf8(*path);
+	std::vector<std::uint8_t> bytes;
+	ModuleSections sections;
+	if (!ReadModuleBytesWithReadOptions(modulePath, {}, bytes, nullptr) ||
+		!ParseModuleSectionsFromBytes(bytes, sections, nullptr)) return false;
+	std::vector<EComDependencyRecord> dependencies;
+	(void)ParseEComDependencies(sections.ecomSectionBytes, dependencies);
+	SymbolResolver resolver(sections.program, sections.resources, modulePath, &sections.losable.removedDefinedItems);
+	if (!resourcesOnly) outText = BuildPublicHeaderText(sections, modulePath, dependencies, {}, {}, resolver);
+	// 公开资源也可作为常量引用，仅补充给检查器的内存接口，不改导出的模块头。
+	for (const auto& item : sections.resources.constants) {
+		if ((item.attr & 0x2) == 0 || IsConstantHidden(item) || IsDependencyDefinedId(dependencies, item.marker)) continue;
+		if (item.pageType != kConstPageValue || item.valueText == "<图片>" || item.valueText == "<声音>")
+			outText += "\r\n.常量 " + TrimAsciiCopy(resolver.ResolveUserName(item.marker)) + ", {}, 公开";
+	}
+	return true;
+}
+
 std::string ComputeLegacyBundleDigest(const ProjectBundle& bundle)
 {
 	return ComputeBundleDigestInternal(bundle, true, false);
@@ -8864,7 +8972,7 @@ bool Generator::GenerateBundleInternal(
 	GenerateOptions effectiveOptions = options;
 	effectiveOptions.supportLibrarySearchDirectories = readOptions.supportLibrarySearchDirectories;
 	effectiveOptions.restrictSupportLibrarySearch = readOptions.restrictSupportLibrarySearch;
-	if (!BuildBundleFromSections(sections, inputPath, effectiveOptions, outBundle)) {
+	if (!BuildBundleFromSections(sections, inputPath, effectiveOptions, outBundle, true)) {
 		if (outError != nullptr && outError->empty()) {
 			*outError = "build_bundle_failed";
 		}
@@ -8912,30 +9020,8 @@ bool ValidateNativeMethodBodyBytes(
 		return true;
 	}
 
-	ByteReader reader(expressionData);
 	std::unique_ptr<StatementBlock> block;
-	std::string parseError;
-	if (!ParseStatementBlock(reader, block, &parseError, false) || block == nullptr) {
-		if (outError != nullptr) {
-			*outError = parseError.empty() ? "function_body_parse_failed" : parseError;
-		}
-		return false;
-	}
-	if (reader.position() != expressionData.size()) {
-		if (outError != nullptr) {
-			std::ostringstream stream;
-			stream << "function_body_trailing_bytes@0x" << std::hex << std::uppercase
-				<< reader.position();
-			if (reader.position() < expressionData.size()) {
-				stream << ":next=0x"
-					<< std::setw(2) << std::setfill('0')
-					<< static_cast<int>(expressionData[reader.position()]);
-			}
-			*outError = stream.str();
-		}
-		return false;
-	}
-	return true;
+	return TryParseFunctionBody(expressionData, 0, block, outError);
 }
 
 bool TryMeasureNativeStatementEndOffset(
@@ -9074,7 +9160,7 @@ bool Generator::GenerateBundleFromBytes(
 	if (!ParseModuleSectionsFromBytes(inputBytes, sections, outError)) {
 		return false;
 	}
-	if (!BuildBundleFromSections(sections, sourcePath, {}, outBundle)) {
+	if (!BuildBundleFromSections(sections, sourcePath, {}, outBundle, false)) {
 		if (outError != nullptr && outError->empty()) {
 			*outError = "build_bundle_failed";
 		}

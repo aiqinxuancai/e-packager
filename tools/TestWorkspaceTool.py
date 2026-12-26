@@ -81,8 +81,15 @@ def main():
         run(copied, '--add-ecom', module)
         run(copied, 'update', '--remove-ecom', 'fixture.ec')
         assert not any(d['kind'] == 'ecom' for d in read_json(workspace / 'project/.module.json')['dependencies'])
-        # 支持库新增仍由 Win32 加载，省略目录入口与显式入口一致。
-        run(decoder, '--add-elib', 'spec', cwd=workspace)
+        # x64 通过配套 Win32 进程读取支持库，省略目录入口与显式入口一致。
+        run(tool, '--add-elib', 'spec', cwd=workspace)
+        spec = next(d for d in read_json(workspace / 'project/.module.json')['dependencies']
+                    if d.get('fileName') == 'spec')
+        assert spec['guid'] and spec['versionText']
+        if arch == 'Win32':
+            expected_library = (spec['guid'], spec['versionText'])
+        else:
+            assert (spec['guid'], spec['versionText']) == expected_library
         run(copied, '--remove-elib', 'spec')
         assert not any(d.get('fileName') == 'spec' for d in read_json(workspace / 'project/.module.json')['dependencies'])
         run(copied, 'update')

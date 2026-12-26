@@ -203,7 +203,9 @@ def main():
             assert not (decoded / item['relativePath']).exists()
             assert len(resources(decoded, kind)) == 1
             assert item['key'] not in json.dumps(read_json(decoded / 'project/_meta.json'), ensure_ascii=False)
-        assert not (decoded / 'project/.native_source.bin').exists()
+        assert (decoded / 'project/.native_source.bin').read_bytes() == baseline.read_bytes()
+        assert (decoded / 'project/.native_source_map.json').is_file()
+        assert not read_json(decoded / 'project/_meta.json')['nativeBundleDigest']
         assert not (decoded / 'ecom').exists() or not list((decoded / 'ecom').iterdir())
         assert not any(p.stem.lower() == 'spec' for p in (decoded / 'elib').glob('*.txt'))
         # 连续刷新不会使旧快照重新有效或恢复已删项。

@@ -1,4 +1,5 @@
 ﻿param([string]$OutputRoot = "$PSScriptRoot/../temp/member-diagnostics-$([guid]::NewGuid().ToString('N'))")
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $OutputRoot = [IO.Path]::GetFullPath($OutputRoot)

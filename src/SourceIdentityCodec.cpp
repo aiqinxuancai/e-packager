@@ -197,13 +197,13 @@ std::string RestoreFlowMask(const std::string& displayed, std::string restored, 
 }
 
 bool RestoreIdentityProgram(const std::string& origin, const std::string& displayedOrigin,
-    const std::string& edited, std::string& canonical, std::string& error)
+    const std::string& edited, std::string& canonical, std::string& error, bool idePage)
 {
     const auto source = Lines(origin), display = Lines(displayedOrigin);
     if (source.size() != display.size()) { error = "native_identity_line_count_mismatch"; return false; }
     if (edited == displayedOrigin) { canonical = origin; return true; }
     const auto flowSource = source.empty() ? Lines(edited) : source;
-    const bool explicitFlow = std::any_of(flowSource.begin(), flowSource.end(), [](const auto& line) {
+    const bool explicitFlow = idePage || std::any_of(flowSource.begin(), flowSource.end(), [](const auto& line) {
         return line.starts_with(".' ") || line.starts_with(".判断开始断 (");
     });
     const auto methods = Parse(source, display);

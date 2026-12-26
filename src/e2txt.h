@@ -1,4 +1,5 @@
 ﻿#pragma once
+#include <unordered_map>
 
 #include <algorithm>
 #include <atomic>
@@ -169,6 +170,9 @@ struct NativeDependencyDllSymbol {
 struct NativeDependencySymbolRecord {
 	std::string name;
 	std::string path;
+	// IDE 用原模块大小及最后写入时间判断是否刷新导入声明。
+	std::int32_t fileSize = 0;
+	std::int64_t fileTime = 0;
 	bool reExport = false;
 	std::vector<DependencyDefinedIdRange> definedIds;
 	std::vector<NativeDependencyClassSymbol> classes;
@@ -200,12 +204,23 @@ struct Dependency {
 	std::vector<DependencyDefinedIdRange> definedIds;
 };
 
+// 按 IDE 显示视图获取失效编号的实际名称，供源码检查使用。
+std::unordered_map<std::int32_t, std::string> ReadNativeDisplayNames(
+	const std::vector<std::uint8_t>& bytes, const std::string& sourcePath);
+
+// 直接读取易模块公开接口，供未导出依赖目录时进行源码检查。
+bool ReadDependencyPublicHeader(const std::string& sourcePath, const Dependency& dependency, std::string& outText, bool resourcesOnly = false);
+
 // 导出页面信息。
 struct Page {
 	std::string typeName;
 	std::string name;
 	std::string sourcePath;
 	std::vector<std::string> lines;
+	// 旧目录的停用循环尾也使用普通引号；解包文本使用显式标记。
+	bool legacyFlow = false;
+	// 仅在生成工程快照时传递原生方法体的解析错误，不写入目录。
+	std::unordered_map<std::int32_t, std::string> nativeParseErrors;
 };
 
 // 导出的窗口 XML 信息。
@@ -280,6 +295,8 @@ struct BundleNativeReference {
 
 // 原生方法快照。
 struct BundleNativeMethodSnapshot {
+	// 从原件重新解析得到，供编辑回包识别未替换的错误注释。
+	std::string nativeParseError;
 	// 声明身份独立于方法体字节码，支持语义重建时保留未知类型。
 	std::int32_t returnType = 0;
 	std::string name;
@@ -293,6 +310,15 @@ struct BundleNativeMethodSnapshot {
 	std::vector<std::int32_t> localTypes;
 	std::vector<BundleUnresolvedVariable> unresolvedVariables;
 	std::vector<BundleNativeReference> identityReferences;
+	// 仅从原生表达式生成的内存索引，不写入解包目录。
+	struct BoundReference {
+		std::int32_t id;
+		std::int16_t library;
+		std::string name;
+		std::string kind;
+		size_t line;
+	};
+	std::vector<BoundReference> bindings;
 	std::vector<std::uint8_t> lineOffset;
 	std::vector<std::uint8_t> blockOffset;
 	std::vector<std::uint8_t> methodReference;
@@ -400,6 +426,12 @@ struct ProjectBundle {
 	std::vector<BundleFolder> folders;
 	std::vector<std::string> rootChildKeys;
 	std::vector<WindowBinding> windowBindings;
+	// 当前原生声明名用于识别工程新增的同名声明，不参与序列化和摘要。
+	std::unordered_map<std::int32_t, std::string> nativeNames;
+	// 原名为空、仅为编辑生成的编号占位名，只在内存中用于回包。
+	std::unordered_map<std::int32_t, std::string> nativePlaceholderNames;
+	// 窗口重建时控件编号会变化，利用所属窗口对齐旧引用。
+	std::unordered_map<std::int32_t, std::int32_t> nativeControlOwners;
 	std::vector<BundleNativeSourceFileSnapshot> nativeSourceSnapshots;
 	// 原生程序集顺序参与模块导入绑定；语义回包保留已有声明的相对位置。
 	std::vector<std::int32_t> nativeClassOrder;
