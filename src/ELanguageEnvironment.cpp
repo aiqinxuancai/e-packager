@@ -162,7 +162,7 @@ bool ConfigureCommandLine(const int argc, char* argv[], std::vector<char*>& argu
     bool seen = false;
     // 其余带值选项原样成对保留，避免把密码或资源名中的 --e-dir 当成选项。
     const std::unordered_set<std::string> flags = {
-        "--main-only", "--compiler-input", "--compile-check", "--compile-static", "--force",
+        "--main-only", "--no-tool-output", "--compiler-input", "--compile-check", "--compile-static", "--force",
         "--no-pdb", "--dll", "--blackmoon", "--legacy-blackmoon", "--help", "--version", "--update"
     };
     for (int index = 1; index < argc; ++index) {

@@ -33,6 +33,8 @@ struct SourceFileInfo {
 	std::string modifiedTimeUtc;
 	std::uint64_t fileSize = 0;
 	std::string md5;
+	bool createdFromScratch = false;
+	std::string projectTypeLabel;
 };
 
 std::string WideToUtf8(const std::wstring& text)
@@ -206,6 +208,53 @@ std::string FormatFileTimeUtc(const FILETIME& fileTime)
 		static_cast<unsigned>(systemTime.wMinute),
 		static_cast<unsigned>(systemTime.wSecond));
 	return buffer;
+}
+
+bool ComputeBytesMd5(
+	const std::vector<std::uint8_t>& bytes,
+	std::string& outMd5,
+	std::string& outError)
+{
+	outMd5.clear();
+	outError.clear();
+
+	HCRYPTPROV provider = 0;
+	HCRYPTHASH hash = 0;
+	bool ok = false;
+	do {
+		if (!CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT) ||
+			!CryptCreateHash(provider, CALG_MD5, 0, 0, &hash)) {
+			outError = "create_md5_failed";
+			break;
+		}
+		if (!bytes.empty() &&
+			!CryptHashData(hash, bytes.data(), static_cast<DWORD>(bytes.size()), 0)) {
+			outError = "hash_bytes_failed";
+			break;
+		}
+		BYTE digest[16] = {};
+		DWORD digestSize = sizeof(digest);
+		if (CryptGetHashParam(hash, HP_HASHVAL, digest, &digestSize, 0) == FALSE) {
+			outError = "read_md5_failed";
+			break;
+		}
+		static constexpr char kHex[] = "0123456789abcdef";
+		outMd5.reserve(digestSize * 2);
+		for (DWORD index = 0; index < digestSize; ++index) {
+			outMd5.push_back(kHex[(digest[index] >> 4) & 0x0F]);
+			outMd5.push_back(kHex[digest[index] & 0x0F]);
+		}
+		ok = true;
+	}
+	while (false);
+
+	if (hash != 0) {
+		CryptDestroyHash(hash);
+	}
+	if (provider != 0) {
+		CryptReleaseContext(provider, 0);
+	}
+	return ok;
 }
 
 bool QuerySourceFileInfo(const std::filesystem::path& inputFile, SourceFileInfo& outInfo, std::string& outError)
@@ -503,7 +552,11 @@ std::string BuildAgentsMarkdown(
 		<< L"\r\n"
 		<< L"## 项目说明\r\n"
 		<< L"\r\n"
-		<< L"当前目录是由 `" << Utf8ToWide(info.fileName) << L"` 解包得到的易语言目录工程。\r\n"
+		<< (info.createdFromScratch
+			? (L"当前目录是由 e-packager 从零新建的易语言目录工程"
+				+ (info.projectTypeLabel.empty() ? std::wstring() : (L"（" + Utf8ToWide(info.projectTypeLabel) + L"）"))
+				+ L"。\r\n")
+			: (L"当前目录是由 `" + Utf8ToWide(info.fileName) + L"` 解包得到的易语言目录工程。\r\n"))
 		<< L"外部编辑器应直接修改本目录内容，再通过 `" << toolCommand << L"` 回包生成 `" << packOutputFileName << L"` 文件。\r\n"
 		<< L"\r\n"
 		<< BuildWorkspaceStructureMarkdown(info, options)
@@ -737,7 +790,8 @@ std::string BuildAgentsMarkdown(
 		<< L"\r\n"
 		<< L"## 工具来源\r\n"
 		<< L"\r\n"
-		<< L"本目录由 [e-packager](https://github.com/aiqinxuancai/e-packager) 解包生成。\r\n";
+		<< L"本目录由 [e-packager](https://github.com/aiqinxuancai/e-packager) "
+		<< (info.createdFromScratch ? L"新建生成。\r\n" : L"解包生成。\r\n");
 	return WideToUtf8(stream.str());
 }
 
@@ -750,8 +804,14 @@ std::string BuildReadmeMarkdown(const SourceFileInfo& info, const WorkspaceWrite
 	stream
 		<< L"# 易语言目录工程\r\n"
 		<< L"\r\n"
-		<< L"本目录由 [e-packager](https://github.com/aiqinxuancai/e-packager) 从 `"
-		<< Utf8ToWide(info.fileName) << L"` 解包生成，可使用 Git 管理版本、查看代码 Diff，并通过外部编辑器或 AI 辅助编辑后回包。\r\n"
+		<< (info.createdFromScratch
+			? (L"本目录由 [e-packager](https://github.com/aiqinxuancai/e-packager) 从零新建生成"
+				+ (info.projectTypeLabel.empty() ? std::wstring() : (L"（" + Utf8ToWide(info.projectTypeLabel) + L"）"))
+				+ L"，可使用 Git 管理版本、查看代码 Diff，并通过外部编辑器或 AI 辅助编辑后回包为 `"
+				+ packOutputFileName + L"`。\r\n")
+			: (L"本目录由 [e-packager](https://github.com/aiqinxuancai/e-packager) 从 `"
+				+ Utf8ToWide(info.fileName)
+				+ L"` 解包生成，可使用 Git 管理版本、查看代码 Diff，并通过外部编辑器或 AI 辅助编辑后回包。\r\n"))
 		<< L"\r\n"
 		<< BuildWorkspaceStructureMarkdown(info, options)
 		<< L"依赖辅助目录按工程类型和解包选项生成，部分目录可能不存在。\r\n"
@@ -916,23 +976,12 @@ bool CopyExecutableToToolDirectory(const std::filesystem::path& outputDir, std::
 	return true;
 }
 
-}  // namespace
-
-static constexpr int kSupportedInfoVersion = 1;
-
-bool WriteWorkspaceFiles(
-	const std::filesystem::path& inputFile,
+bool WriteWorkspaceFilesFromInfo(
+	const SourceFileInfo& info,
 	const std::filesystem::path& outputDir,
 	std::string& outError,
 	const WorkspaceWriteOptions& options)
 {
-	outError.clear();
-
-	SourceFileInfo info;
-	if (!QuerySourceFileInfo(inputFile, info, outError)) {
-		return false;
-	}
-
 	if (!WriteUtf8TextFileBom(outputDir / "info.json", BuildInfoJson(info, options).dump(2))) {
 		outError = "write_info_json_failed: " + PathToUtf8(outputDir / "info.json");
 		return false;
@@ -954,6 +1003,55 @@ bool WriteWorkspaceFiles(
 	}
 
 	return true;
+}
+
+}  // namespace
+
+static constexpr int kSupportedInfoVersion = 1;
+
+bool WriteWorkspaceFiles(
+	const std::filesystem::path& inputFile,
+	const std::filesystem::path& outputDir,
+	std::string& outError,
+	const WorkspaceWriteOptions& options)
+{
+	outError.clear();
+
+	SourceFileInfo info;
+	if (!QuerySourceFileInfo(inputFile, info, outError)) {
+		return false;
+	}
+
+	return WriteWorkspaceFilesFromInfo(info, outputDir, outError, options);
+}
+
+bool WriteNewProjectWorkspaceFiles(
+	const NewWorkspaceSourceInfo& sourceInfo,
+	const std::filesystem::path& outputDir,
+	std::string& outError,
+	const WorkspaceWriteOptions& options)
+{
+	outError.clear();
+
+	SourceFileInfo info;
+	info.fileName = sourceInfo.fileName.empty() ? std::string("project.e") : sourceInfo.fileName;
+	info.fullPath = sourceInfo.sourcePath;
+	info.sourceFileKind = "e";
+	FILETIME nowUtc = {};
+	GetSystemTimeAsFileTime(&nowUtc);
+	info.modifiedTimeUtc = FormatFileTimeUtc(nowUtc);
+	info.fileSize = static_cast<std::uint64_t>(sourceInfo.initialBytes.size());
+	if (!ComputeBytesMd5(sourceInfo.initialBytes, info.md5, outError)) {
+		return false;
+	}
+	info.createdFromScratch = true;
+	info.projectTypeLabel = sourceInfo.projectTypeLabel;
+
+	WorkspaceWriteOptions effectiveOptions = options;
+	if (effectiveOptions.defaultPackOutputFileName.empty()) {
+		effectiveOptions.defaultPackOutputFileName = info.fileName;
+	}
+	return WriteWorkspaceFilesFromInfo(info, outputDir, outError, effectiveOptions);
 }
 
 bool ResolveProjectRoot(

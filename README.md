@@ -3,6 +3,10 @@
 让易语言项目享有现代开发体验：Git 版本管理、代码 Diff、AI 辅助编辑、命令行编译。
 
 ```bash
+# 从零新建易语言工程（窗口 / 控制台 / DLL / 易模块）
+e-packager newproj window MyApp\
+e-packager newproj console MyCli.e
+
 # 解包：.e → 可读目录
 e-packager unpack MyApp.e MyApp\
 
@@ -296,6 +300,36 @@ e-packager compile-check MyApp.e \
 `systemInfo.compileType` 的已知值为 `0`（窗口 EXE）、`1`（控制台 EXE）、`2`（DLL）、`1000`（易模块），未知整数值也会保留。`projectSubsystem` 仅用于 EXE，显式设置 `windows` / `console` 时会更新 EXE 类型；DLL、易模块及未知类型应为 `unknown`，冲突配置会报错。主动转换工程种类时需同时设置这两个字段，并自行调整对应的启动代码和公开接口。
 
 ## 🔧 其他命令
+
+### 从零新建工程（`newproj`）
+
+无需现成 `.e` 模板，直接按语义创建新的易语言目录工作区或 `.e` 源文件：
+
+```bash
+# 创建目录工作区（支持 window / console / dll / module 及常用别名）
+e-packager newproj window MyWinApp\
+e-packager newproj console MyConsoleApp\ --name 我的控制台 --version 1.2
+e-packager newproj dll MyDll\
+e-packager newproj module MyModule\ --no-tool-output
+
+# 也可直接输出 .e 工程文件（支持 --password；不支持直接写出 .ec）
+e-packager newproj window MyWinApp.e
+e-packager newproj console MyConsoleApp.e --password 123456
+
+# 也可使用 --type 显式指定类型
+e-packager newproj MyWinApp\ --type win
+```
+
+支持的工程类型：
+
+| 类型 | 别名 | 对应原生类型 | 初始结构 |
+| --- | --- | --- | --- |
+| `window` | `win` / `gui` / `win_exe` / `窗口` | `compileType=0`（窗口 EXE） | `窗口程序集_启动窗口` + `_启动窗口.xml` |
+| `console` | `cui` / `cli` / `win_console_exe` / `控制台` | `compileType=1`（控制台 EXE） | `程序集1`（含 `_启动子程序`） |
+| `dll` | `win_dll` / `动态链接库` | `compileType=2`（DLL） | `程序集1`（含 `_启动子程序` 与 `_临时子程序`；编译 DLL 前需新增至少一个 `公开` 子程序） |
+| `module` | `ecom` / `ec` / `模块` / `易模块` | `compileType=1000`（易模块） | `程序集1`（含 `_启动子程序` 与 `_临时子程序`） |
+
+新建工作区默认自动关联系统核心支持库（`krnln`）、导出 `elib/` 接口文档（可用 `--main-only` 跳过）并复制 `tool/e-packager.exe`（可用 `--no-tool-output` 跳过）；工作区不含 `.native_source.bin`，回包始终走纯语义重建。默认不覆盖已有 `.e` 文件或非空目录，需覆盖时加 `--force`。
 
 ### 刷新派生内容
 

@@ -39,6 +39,7 @@
 #include "UpdateCheck.h"
 #include "WorkspaceProjectSupport.h"
 #include "WorkspaceUpdate.h"
+#include "NewProjectCommand.h"
 #include "e2txt.h"
 #include "version.h"
 
@@ -2435,6 +2436,7 @@ void PrintUsage()
 	std::cout << Utf8Literal(u8"  e-packager <input.fne|input.npk|input.opk>          # 导出支持库公开接口到同目录 .txt") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager unpack <input.e|input.ec> <output-dir> [--password <text>] [--main-only] [--no-tool-output]    # 拆包到指定目录") << std::endl;
 	std::cout << Utf8Literal(u8"       --no-tool-output 不复制封包工具到解包目录及依赖模块目录；默认写出 tool/e-packager.exe。") << std::endl;
+	std::cout << Utf8Literal(u8"  e-packager newproj <window|console|dll|module> <output-dir|output.e> [--name <名称>] [--version <主.次>] [--main-only] [--no-tool-output] [--password <text>] [--force]  # 从零新建易语言工程（窗口/控制台/DLL/易模块）") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager decrypt-fne <input.fne|input.npk|input.opk> [output.txt]  # COM 包装库需易语言安装，x64 版需配套 Win32 工作进程") << std::endl;
 	std::cout << Utf8Literal(u8"  e-packager pack <input-dir> <output.e|output.ec> [--password <text>] [--compile-check ...]  # 封包，可选 AutoLinker 无头编译确认") << std::endl;
 	std::cout << Utf8Literal(u8"       --compile-check [--eide <e.exe>] [--compile-target auto|win_exe|win_console_exe|win_dll|ecom] [--compile-static] [--compile-timeout <seconds>]") << std::endl;
@@ -2501,6 +2503,9 @@ int RunCommand(int argc, char* argv[])
 			return EXIT_FAILURE;
 		}
 		return RunUnpack(argv[2], argv[3], unpackOptions);
+	}
+	if (command == "newproj") {
+		return new_project::RunCommand(argc, argv);
 	}
 	if (command == "decrypt-fne" || command == "dump-fne") {
 		if (argc < 3 || argc > 4) {
