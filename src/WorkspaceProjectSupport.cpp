@@ -17,6 +17,7 @@
 #include "..\thirdparty\json.hpp"
 #include "PathHelper.h"
 #include "ELanguageEnvironment.h"
+#include "FormControlPropertyBridge.h"
 
 #pragma comment(lib, "Advapi32.lib")
 
@@ -402,16 +403,20 @@ std::wstring BuildWorkspaceStructureMarkdown(const SourceFileInfo& info, const W
 		<< L"| `src/.DLL声明.txt` | DLL 声明。 |\r\n"
 		<< L"| `src/.常量.txt` | 常量定义。 |\r\n"
 		<< L"| `src/.全局变量.txt` | 全局变量定义。 |\r\n"
-		<< L"| `project/` | 封包所需元数据与原生快照，请勿随意删除。 |\r\n"
+		<< (info.createdFromScratch
+			? L"| `project/` | 封包所需元数据（新建工程不含原生二进制快照），请勿随意删除。 |\r\n"
+			: L"| `project/` | 封包所需元数据与原生快照，请勿随意删除。 |\r\n")
 		<< headerDirectoryLine
 		<< dependencyDirectoryLines
 		<< L"| `image/` | 图片资源 / 二进制资源及 `list.json`。 |\r\n"
 		<< L"| `audio/` | 音频资源 / 二进制资源及 `list.json`。 |\r\n"
-		<< (options.copyToolExecutable ? L"| `tool/` | 当前目录自带的 `e-packager.exe`。 |\r\n" : L"")
+		<< (options.copyToolExecutable ? L"| `tool/` | 当前目录自带的 `e-packager.exe`（x64 配套可用时一并附带 `e-packager-x86.exe`）。 |\r\n" : L"")
 		<< L"| `pack/` | 默认回包输出目录，首次回包时生成。 |\r\n"
 		<< L"| `README.md` | 项目结构与回包入门说明。 |\r\n"
 		<< L"| `AGENTS.md` | 供 AI Agent 使用的源码编辑规则与操作说明。 |\r\n"
-		<< L"| `info.json` | 记录本目录来源 `" << infoJsonSourceType << L"` 的文件名、路径、类型、修改时间、尺寸、MD5。 |\r\n"
+		<< (info.createdFromScratch
+			? (L"| `info.json` | 记录本新建工程的默认回包文件名、类型、创建时间、初始基线尺寸与 MD5。 |\r\n")
+			: (L"| `info.json` | 记录本目录来源 `" + infoJsonSourceType + L"` 的文件名、路径、类型、修改时间、尺寸、MD5。 |\r\n"))
 		<< L"\r\n";
 	return stream.str();
 }
@@ -966,13 +971,30 @@ bool CopyExecutableToToolDirectory(const std::filesystem::path& outputDir, std::
 
 	const std::filesystem::path destination = toolDir / "e-packager.exe";
 	// 工作区内的工具重新解包到自身目录时，无需覆盖正在运行的同一文件。
-	if (std::filesystem::equivalent(executablePath, destination, ec) && !ec) return true;
-	ec.clear();
-	std::filesystem::copy_file(executablePath, destination, std::filesystem::copy_options::overwrite_existing, ec);
-	if (ec) {
-		outError = "copy_tool_exe_failed: " + PathToUtf8(destination) + " => " + ec.message();
-		return false;
+	if (!(std::filesystem::equivalent(executablePath, destination, ec) && !ec)) {
+		ec.clear();
+		std::filesystem::copy_file(executablePath, destination, std::filesystem::copy_options::overwrite_existing, ec);
+		if (ec) {
+			outError = "copy_tool_exe_failed: " + PathToUtf8(destination) + " => " + ec.message();
+			return false;
+		}
 	}
+#ifdef _WIN64
+	// x64 处理经典窗口属性与 x86 支持库需要配套的 e-packager-x86.exe；可用时一并复制到 tool/。
+	const std::filesystem::path workerPath = e2txt::FindFormControlPropertyWorkerExecutable();
+	if (!workerPath.empty()) {
+		const std::filesystem::path workerDestination = toolDir / L"e-packager-x86.exe";
+		ec.clear();
+		if (!(std::filesystem::equivalent(workerPath, workerDestination, ec) && !ec)) {
+			ec.clear();
+			std::filesystem::copy_file(workerPath, workerDestination, std::filesystem::copy_options::overwrite_existing, ec);
+			if (ec) {
+				outError = "copy_tool_worker_exe_failed: " + PathToUtf8(workerDestination) + " => " + ec.message();
+				return false;
+			}
+		}
+	}
+#endif
 	return true;
 }
 

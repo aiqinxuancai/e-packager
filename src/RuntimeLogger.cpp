@@ -57,6 +57,7 @@ struct LoggerState {
     bool locationReported = false;
     bool resetPending = false;
     bool traceResetPending = false;
+    bool skipWorkingDirectory = false;
 };
 
 LoggerState& State()
@@ -87,7 +88,10 @@ void InitializeCandidates(LoggerState& state)
         state.candidates.push_back(std::move(path));
     };
     std::error_code error;
-    append(std::filesystem::current_path(error));
+    const auto skipCwdEnv = EnvironmentDirectory(L"E_PACKAGER_LOG_SKIP_CWD");
+    if (!state.skipWorkingDirectory && skipCwdEnv != L"1") {
+        append(std::filesystem::current_path(error));
+    }
     std::wstring executable(32768, L'\0');
     const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
     if (length != 0 && length < executable.size()) {
@@ -156,6 +160,25 @@ void BeginSession() noexcept
         state.file.Reset();
         state.resetPending = true;
         state.traceResetPending = true;
+    } catch (...) {}
+}
+
+void SetSkipWorkingDirectory(const bool skip) noexcept
+{
+    const PreserveLastError preserve;
+    try {
+        auto& state = State();
+        const std::lock_guard lock(state.mutex);
+        SetEnvironmentVariableW(L"E_PACKAGER_LOG_SKIP_CWD", skip ? L"1" : nullptr);
+        if (state.skipWorkingDirectory == skip) return;
+        state.skipWorkingDirectory = skip;
+        if (!state.locationReported) {
+            state.file.Reset();
+            state.candidates.clear();
+            state.candidateIndex = 0;
+            state.failures.clear();
+            state.initialized = false;
+        }
     } catch (...) {}
 }
 

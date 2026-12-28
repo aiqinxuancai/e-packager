@@ -2931,6 +2931,17 @@ int MainImpl(int argc, char* argv[])
 		~WorkerCleanup() { e2txt::ShutdownFormControlWorker(); }
 	} workerCleanup;
 	ConfigureConsoleForUtf8();
+	// newproj 避免在空当前目录中先落盘 e-packager.log 导致 `newproj <type> .` 误判目录非空。
+	{
+		for (int index = 1; index < argc; ++index) {
+			const std::string_view arg = argv[index];
+			if (arg == "--log-worker") continue;
+			if (arg == "--e-dir") { ++index; continue; }
+			if (arg.starts_with("--e-dir=")) continue;
+			if (arg == "newproj") runtime_logger::SetSkipWorkingDirectory(true);
+			break;
+		}
+	}
 	// 编译器派生的解码进程属于同一次运行，只追加日志。
 	if (argc > 1 && std::string_view(argv[1]) == "--log-worker") {
 		++argv;  // 保留 CRT 原始参数表，便于还原宽字符路径。

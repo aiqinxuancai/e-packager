@@ -238,7 +238,12 @@ std::vector<std::filesystem::path> BuildSupportLibraryCandidates(
         } else {
             // 先探测并记录安装，工程自带开发支持库仍保留原有搜索优先级。
             const auto installation = GetInstallationDirectory();
-            if (!sourcePath.empty()) appendRoot(sourcePath.parent_path(), true);
+            if (!sourcePath.empty()) {
+                std::error_code dirError;
+                const auto anchor = std::filesystem::is_directory(sourcePath, dirError)
+                    ? sourcePath : sourcePath.parent_path();
+                appendRoot(anchor, true);
+            }
             std::error_code error;
             appendRoot(std::filesystem::current_path(error), true);
             appendRoot(ExecutableDirectory(), true);

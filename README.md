@@ -305,19 +305,19 @@ e-packager compile-check MyApp.e \
 
 无需现成 `.e` 模板，直接按语义创建新的易语言目录工作区或 `.e` 源文件：
 
-```bash
+```powershell
 # 创建目录工作区（支持 window / console / dll / module 及常用别名）
-e-packager newproj window MyWinApp\
-e-packager newproj console MyConsoleApp\ --name 我的控制台 --version 1.2
-e-packager newproj dll MyDll\
-e-packager newproj module MyModule\ --no-tool-output
+e-packager newproj window MyWinApp
+e-packager newproj console MyConsoleApp --name 我的控制台 --version 1.2
+e-packager newproj dll MyDll
+e-packager newproj module MyModule --no-tool-output
 
 # 也可直接输出 .e 工程文件（支持 --password；不支持直接写出 .ec）
 e-packager newproj window MyWinApp.e
 e-packager newproj console MyConsoleApp.e --password 123456
 
 # 也可使用 --type 显式指定类型
-e-packager newproj MyWinApp\ --type win
+e-packager newproj MyWinApp --type win
 ```
 
 支持的工程类型：
@@ -329,7 +329,7 @@ e-packager newproj MyWinApp\ --type win
 | `dll` | `win_dll` / `动态链接库` | `compileType=2`（DLL） | `程序集1`（含 `_启动子程序` 与 `_临时子程序`；编译 DLL 前需新增至少一个 `公开` 子程序） |
 | `module` | `ecom` / `ec` / `模块` / `易模块` | `compileType=1000`（易模块） | `程序集1`（含 `_启动子程序` 与 `_临时子程序`） |
 
-新建工作区默认自动关联系统核心支持库（`krnln`）、导出 `elib/` 接口文档（可用 `--main-only` 跳过）并复制 `tool/e-packager.exe`（可用 `--no-tool-output` 跳过）；工作区不含 `.native_source.bin`，回包始终走纯语义重建。默认不覆盖已有 `.e` 文件或非空目录，需覆盖时加 `--force`。
+新建工作区默认自动关联系统核心支持库（`krnln`）并复制 `tool/e-packager.exe`（x64 在配套工作进程可用时一并复制 `tool/e-packager-x86.exe`，可用 `--no-tool-output` 跳过）；Win32 版在核心支持库可用时默认导出 `elib/` 接口文档（x64 版与 `unpack` 一致跳过 `elib/*.txt` 导出，可用 `--main-only` 跳过）。工作区不含 `.native_source.bin`，回包始终走纯语义重建。默认不覆盖已有 `.e` 文件或非空目录，需覆盖时加 `--force`（拒绝覆盖符号链接/目录联接或包含未登记源码文件的 `src/` 目录）。
 
 ### 刷新派生内容
 

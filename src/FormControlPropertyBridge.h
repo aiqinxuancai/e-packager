@@ -7,6 +7,8 @@ namespace e2txt {
 
 // 属性接口只能在支持库匹配的进程位数中调用；桥接仅传递值，不传递指针。
 bool InvokeFormControlWorker(const nlohmann::json& request, nlohmann::json& response, std::string* error);
+// 查找当前程序配套的 Win32 属性工作进程路径；x64 未找到时返回空路径。
+std::filesystem::path FindFormControlPropertyWorkerExecutable();
 // 内部 Win32 属性工作进程入口。
 int RunFormControlWorker(const std::filesystem::path& request, const std::filesystem::path& response);
 // 内部常驻 Win32 管道工作进程；一次主命令复用进程，父进程退出时终止。

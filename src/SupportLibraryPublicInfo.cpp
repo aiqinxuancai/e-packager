@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <unordered_map>
@@ -197,10 +198,12 @@ std::string SanitizeFileName(std::string name)
 bool ResolveSupportLibraryPath(
 	const std::filesystem::path& sourcePath,
 	const std::string& libraryFileName,
-	std::filesystem::path& outResolvedPath)
+	std::filesystem::path& outResolvedPath,
+	const std::filesystem::path& preferredResolvedPath = {})
 {
 	outResolvedPath.clear();
-	const auto candidates = e_language_environment::BuildSupportLibraryCandidates(sourcePath, std::filesystem::path(TrimAsciiCopy(libraryFileName)));
+	const auto candidates = e_language_environment::BuildSupportLibraryCandidates(
+		sourcePath, std::filesystem::path(TrimAsciiCopy(libraryFileName)), {}, false, preferredResolvedPath);
 	runtime_logger::LogLibrarySearch("public_info", LocalToUtf8Text(libraryFileName), sourcePath, candidates);
 	for (const auto& candidate : candidates) {
 		std::error_code ec;
@@ -1741,6 +1744,28 @@ bool LoadSupportLibraryMetadata(
 	LibraryMetadata& outMetadata,
 	std::string& outError)
 {
+	// 同一进程内缓存已失败的支持库路径，避免对损坏或不兼容 DLL 二次加载导致崩溃。
+	static std::mutex failedCacheMutex;
+	static std::unordered_map<std::string, std::string> failedMetadataCache;
+	std::error_code normEc;
+	const std::filesystem::path normalizedPath =
+		std::filesystem::absolute(inputPath, normEc).lexically_normal();
+	const std::string cacheKey = ToLowerAsciiCopy(PathToUtf8(normEc ? inputPath : normalizedPath));
+	{
+		std::lock_guard<std::mutex> lock(failedCacheMutex);
+		if (const auto it = failedMetadataCache.find(cacheKey); it != failedMetadataCache.end()) {
+			outMetadata = {};
+			outError = it->second;
+			return false;
+		}
+	}
+
+	const auto recordFailure = [&](const std::string& reason) {
+		std::lock_guard<std::mutex> lock(failedCacheMutex);
+		failedMetadataCache.emplace(cacheKey, reason.empty() ? std::string("support_library_metadata_load_failed") : reason);
+		return false;
+	};
+
 	LoadedSupportLibraryDump ignoredDump;
 #ifdef _WIN64
 	// COM 包装库始终由 x86 运行库读取，不能将包装文件当成 PE 探测。
@@ -1755,7 +1780,7 @@ bool LoadSupportLibraryMetadata(
 			{{"operation", "library_metadata"}, {"path", PathToUtf8(inputPath)}}, response, &outError)) {
 			runtime_logger::Write(runtime_logger::Level::Error,
 				"support_library_x86_worker_failed: path=" + PathToUtf8(inputPath) + ", reason=" + outError);
-			return false;
+			return recordFailure(outError);
 		}
 		outMetadata = response.at("metadata").get<LibraryMetadata>();
 		outMetadata.filePath = inputPath;
@@ -1764,9 +1789,10 @@ bool LoadSupportLibraryMetadata(
 			"support_library_x86_worker_loaded: path=" + PathToUtf8(inputPath));
 		return true;
 	}
-	return false;
+	return recordFailure(outError);
 #else
-	return TryLoadSupportLibraryDump(inputPath, ignoredDump, outError, &outMetadata, false);
+	if (TryLoadSupportLibraryDump(inputPath, ignoredDump, outError, &outMetadata, false)) return true;
+	return recordFailure(outError);
 #endif
 }
 
@@ -1859,7 +1885,7 @@ ExportResult ExportDependencies(
 		}
 
 		std::filesystem::path resolvedPath;
-		if (!ResolveSupportLibraryPath(sourcePath, libraryName, resolvedPath)) {
+		if (!ResolveSupportLibraryPath(sourcePath, libraryName, resolvedPath, Utf8PathToPath(dependency.resolvedPath))) {
 			e2txt::AddRuntimeWarning(
 				Utf8Literal(u8"未找到支持库依赖：") + libraryName);
 			continue;

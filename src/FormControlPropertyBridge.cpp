@@ -185,19 +185,12 @@ struct Handle {
 
 std::filesystem::path FindWorker()
 {
-    std::wstring executable(32768, L'\0');
-    const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
-    if (!length || length >= executable.size()) throw std::runtime_error("property_worker_executable_path_failed");
-    executable.resize(length);
-#ifndef _WIN64
-    return executable;
-#else
-    const auto base = std::filesystem::path(executable).parent_path();
-    for (const auto& candidate : {base / L"e-packager-x86.exe",
-         base.parent_path().parent_path() / L"Win32" / base.filename() / L"e-packager.exe"}) {
-        if (std::filesystem::is_regular_file(candidate)) return candidate;
-    }
+    const auto worker = FindFormControlPropertyWorkerExecutable();
+    if (!worker.empty()) return worker;
+#ifdef _WIN64
     throw std::runtime_error("property_worker_missing: place Win32 e-packager-x86.exe beside the x64 executable");
+#else
+    throw std::runtime_error("property_worker_executable_path_failed");
 #endif
 }
 
@@ -343,6 +336,26 @@ void ShutdownFormControlWorker() noexcept
         state.worker.Stop();
         state.cache.clear();
     } catch (...) {}
+}
+
+std::filesystem::path FindFormControlPropertyWorkerExecutable()
+{
+    std::wstring executable(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (!length || length >= executable.size()) return {};
+    executable.resize(length);
+#ifndef _WIN64
+    return executable;
+#else
+    const auto base = std::filesystem::path(executable).parent_path();
+    std::error_code ec;
+    for (const auto& candidate : {base / L"e-packager-x86.exe",
+         base.parent_path().parent_path() / L"Win32" / base.filename() / L"e-packager.exe"}) {
+        ec.clear();
+        if (std::filesystem::is_regular_file(candidate, ec) && !ec) return candidate;
+    }
+    return {};
+#endif
 }
 
 bool InvokeFormControlWorker(const json& request, json& response, std::string* error)

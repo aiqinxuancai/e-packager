@@ -21,15 +21,17 @@ enum class ProjectTemplate {
 struct Options {
 	ProjectTemplate projectTemplate = ProjectTemplate::Window;
 	std::filesystem::path outputPath;
-	// 工程名称（本地代码页）；为空时根据输出路径自动推导。
+	// 工程名称（CP936/GBK 文本）；为空时根据输出路径自动推导。
 	std::string projectName;
 	// 工程版本号，格式为 major 或 major.minor，默认 1.0。
 	std::string versionText = "1.0";
-	// 直接输出 .e 文件时的可选打开密码。
+	// 是否显式传入了 --password（用于区分空密码与未指定密码）。
+	bool hasPassword = false;
+	// 直接输出 .e 文件时的可选打开密码（CP936/GBK 文本）。
 	std::string password;
 	// 输出工作区目录时跳过 tool/e-packager.exe 复制。
 	bool copyToolExecutable = true;
-	// 输出工作区目录时导出 elib/ 支持库公开接口参考文档。
+	// 输出工作区目录时导出 elib/ 支持库公开接口参考文档（仅 Win32 且核心支持库可用时）。
 	bool exportDependencyArtifacts = true;
 	// 允许覆盖已有 .e 文件或写入非空目录。
 	bool force = false;
@@ -51,6 +53,8 @@ bool BuildProjectBundle(
 	bool outputIsFile,
 	e2txt::ProjectBundle& outBundle,
 	std::string& outDefaultPackFileNameUtf8,
+	bool& outKrnlnMetadataVerified,
+	std::string& outKrnlnResolvedPathUtf8,
 	std::string& outError);
 
 // 执行新建工程：输出 .e 文件或完整目录工作区。
